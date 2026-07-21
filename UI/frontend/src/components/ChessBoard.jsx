@@ -5,7 +5,7 @@ import axios from 'axios';
 
 const ChessBoard = () => {
   // אתחול משחק שחמט חדש באמצעות chess.js
-  const [game, setGame] = useState(new Chess());
+  const [game, setGame] = React.useState(new Chess());
   // שמירת מצב הלוח בפורמט FEN (מחרוזת שמייצגת את מיקום הכלים)
   const [gameFen, setGameFen] = useState(game.fen());
   // משתנה לבדיקה האם ה-AI חושב כרגע
@@ -19,7 +19,7 @@ const ChessBoard = () => {
         setGameFen(game.fen());
         return result;
       }
-    } catch (error) {
+    } catch {
       // אם המהלך לא חוקי לפי חוקי השחמט, הפונקציה תחזיר null
       return null;
     }
@@ -87,7 +87,7 @@ const ChessBoard = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '20px' }}>
-      <h2>משחק שחמט נגד AI מקומי</h2>
+      <h2>משחק שחמט נגד ChatGPT</h2>
       
       {isAiThinking && <p style={{ color: 'blue', fontWeight: 'bold' }}>🤖 ה-AI חושב על מהלך...</p>}
       {!isAiThinking && <p style={{ color: 'green' }}>⚪ התור שלך (לבן)</p>}

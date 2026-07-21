@@ -3,7 +3,19 @@ node_modules/
 UI/frontend/dist/
 UI/frontend/node_modules/
 .env
+.env.*
+!.env.example
+!**/.env.example
 __pycache__/
 *.pyc
 dist/
 *.log
+
+# Local GitHub/deployment utilities (not part of the application)
+gh_cli/
+gh_cli.zip
+check_pages.py
+deploy_gh_pages.py
+fetch_site.py
+list_gh_pages_tree.py
+test_urls.py

@@ -1,181 +1,209 @@
 ﻿import React, { useState, useRef, useEffect } from "react";
 import { Chess } from "chess.js";
-import axios from "axios";
 import "./App.css";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+
+const PLAYER_OPTIONS = [
+  { id: "human", label: "אדם" },
+  { id: "local", label: "ChatGPT" },
+  { id: "gemini", label: "Gemini" },
+  { id: "grok", label: "Grok" },
+  { id: "claude", label: "Claude" },
+];
+
+const PLAYER_NAMES = Object.fromEntries(PLAYER_OPTIONS.map((option) => [option.id, option.label]));
+
+function cloneGame(board) {
+  const clone = new Chess();
+  const pgn = board.pgn();
+
+  if (pgn) {
+    clone.loadPgn(pgn);
+  }
+
+  return clone;
+}
+
+function moveFromUci(game, uci) {
+  if (typeof uci !== "string" || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) {
+    return null;
+  }
+  try {
+    return game.move({
+      from: uci.slice(0, 2),
+      to: uci.slice(2, 4),
+      promotion: uci.slice(4, 5) || "q",
+    });
+  } catch {
+    return null;
+  }
+}
 
 function App() {
-  const [game, setGame] = useState(new Chess());
+  const [game, setGame] = React.useState(new Chess());
   const [history, setHistory] = useState([]);
   const [status, setStatus] = useState("תורך! (לבן)");
   const [loading, setLoading] = useState(false);
   const [gameOver, setGameOver] = useState(false);
   const [selectedSquare, setSelectedSquare] = useState(null);
-  const [difficulty, setDifficulty] = useState("medium");
+  const [difficulties, setDifficulties] = useState({ w: "medium", b: "medium" });
+  const [participants, setParticipants] = useState({ w: "human", b: "local" });
+  const [providers, setProviders] = useState([
+    { id: "local", label: "ChatGPT", enabled: true, model: "minimax" },
+  ]);
+  const [providerError, setProviderError] = useState("");
+  const [isRunning, setIsRunning] = useState(true);
+  const [moveDelay, setMoveDelay] = useState(900);
   const [draggingPiece, setDraggingPiece] = useState(null);
   const [dragFrom, setDragFrom] = useState(null);
   const [dragPos, setDragPos] = useState({ x: 0, y: 0 });
   const dragContainerRef = useRef(null);
-  const [showPeople, setShowPeople] = useState(true);
-  const [captionIdx, setCaptionIdx] = useState(0);
-  const [stickers, setStickers] = useState([]);
-  const [overlays, setOverlays] = useState([]);
-  const [placePeopleMode, setPlacePeopleMode] = useState(false);
-  const [overlayDragId, setOverlayDragId] = useState(null);
-  const [overlayDragFrom, setOverlayDragFrom] = useState(null);
-  const [overlayDragPos, setOverlayDragPos] = useState({ x: 0, y: 0 });
 
-  const captions = [
-    'חבורה של ברווזים? לא, זה רק אנחנו',
-    'חימום מדורה 💥 - שיפוץ פתוח',
-    'מי הביא את הבירה? 🍺',
-    'מחשבות עמוקות על פתיחת רגליים במטקה'
-  ];
-
-  const togglePeople = () => setShowPeople((s) => !s);
-  const nextCaption = () => setCaptionIdx((i) => (i + 1) % captions.length);
-  const addSticker = (emoji) => {
-    const id = Date.now().toString(36);
-    const left = 10 + Math.random() * 70; // percent
-    const top = 10 + Math.random() * 70;
-    setStickers((s) => [...s, { id, emoji, left, top }]);
-  };
-
-  const togglePlaceMode = () => setPlacePeopleMode((s) => !s);
-
-  const placeOverlayOnSquare = (square) => {
-    const id = Date.now().toString(36);
-    setOverlays((o) => [...o, { id, square }]);
-    setPlacePeopleMode(false);
-  };
-
-  const startOverlayDrag = (e, id, fromSquare) => {
-    e.stopPropagation();
-    setOverlayDragId(id);
-    setOverlayDragFrom(fromSquare);
-    setOverlayDragPos({ x: e.clientX, y: e.clientY });
-    try { e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId); } catch (err) {}
-  };
-
-  const onOverlayPointerMove = (e) => {
-    if (!overlayDragId) return;
-    setOverlayDragPos({ x: e.clientX, y: e.clientY });
-  };
-
-  const endOverlayDrag = (e) => {
-    if (!overlayDragId) return;
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    let sq = null;
-    if (el) {
-      const squareEl = el.closest && el.closest('[data-square]');
-      if (squareEl) sq = squareEl.getAttribute('data-square');
-    }
-
-    setOverlays((prev) => prev.map((ov) => ov.id === overlayDragId ? { ...ov, square: sq || ov.square } : ov));
-
-    setOverlayDragId(null);
-    setOverlayDragFrom(null);
-    setOverlayDragPos({ x: 0, y: 0 });
-  };
+  const humanColor = participants.w === "human" ? "w" : participants.b === "human" ? "b" : "w";
 
   useEffect(() => {
-    if (overlayDragId) {
-      window.addEventListener('pointermove', onOverlayPointerMove);
-      window.addEventListener('pointerup', endOverlayDrag);
-      window.addEventListener('pointercancel', endOverlayDrag);
-    } else {
-      window.removeEventListener('pointermove', onOverlayPointerMove);
-      window.removeEventListener('pointerup', endOverlayDrag);
-      window.removeEventListener('pointercancel', endOverlayDrag);
-    }
+    let active = true;
+
+    fetch(`${API_URL}/api/providers`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("לא ניתן לקרוא את מצב ספקי ה-AI");
+        return response.json();
+      })
+      .then((data) => {
+        if (!active) return;
+        setProviders(Array.isArray(data.providers) ? data.providers : []);
+        setProviderError("");
+      })
+      .catch((error) => {
+        if (!active) return;
+        setProviderError(error.message);
+      });
 
     return () => {
-      window.removeEventListener('pointermove', onOverlayPointerMove);
-      window.removeEventListener('pointerup', endOverlayDrag);
-      window.removeEventListener('pointercancel', endOverlayDrag);
+      active = false;
     };
-  }, [overlayDragId]);
+  }, []);
 
-  const resetGame = () => {
-    const newGame = new Chess();
-    setGame(newGame);
-    setHistory([]);
-    setStatus("תורך! (לבן)");
-    setLoading(false);
-    setGameOver(false);
-    setSelectedSquare(null);
-  };
-
-  const updateStatus = (board) => {
+  const updateStatus = (board, roster = participants, running = isRunning) => {
     setHistory(board.history());
 
     if (board.isCheckmate()) {
       const winner = board.turn() === "w" ? "שחור" : "לבן";
       setStatus(`מט! ${winner} ניצח!`);
       setGameOver(true);
-    } else if (board.isDraw()) {
+      setIsRunning(false);
+      return;
+    }
+    if (board.isDraw()) {
       setStatus("תיקו!");
       setGameOver(true);
-    } else if (board.inCheck()) {
-      setStatus(board.turn() === "w" ? "⚠️ בדיקה! תורך! (לבן)" : "⚠️ AI חושב...");
+      setIsRunning(false);
+      return;
+    }
+
+    const colorLabel = board.turn() === "w" ? "לבן" : "שחור";
+    const player = roster[board.turn()];
+    const checkPrefix = board.inCheck() ? "⚠️ שח! " : "";
+    if (!running) {
+      setStatus(`${checkPrefix}המשחק מושהה`);
+    } else if (player === "human") {
+      setStatus(`${checkPrefix}תור ${colorLabel} — אדם`);
     } else {
-      setStatus(board.turn() === "w" ? "תורך! (לבן)" : "AI חושב...");
+      setStatus(`${checkPrefix}${PLAYER_NAMES[player]} חושב...`);
     }
   };
 
-  const requestAIMove = async (currentGame) => {
+  const startNewGame = (roster = participants, runImmediately = false) => {
+    const newGame = new Chess();
+    setGame(newGame);
+    setHistory([]);
+    setLoading(false);
+    setGameOver(false);
+    setSelectedSquare(null);
+    setIsRunning(runImmediately);
+    updateStatus(newGame, roster, runImmediately);
+  };
+
+  const resetGame = () => startNewGame(participants, false);
+
+  const handleParticipantChange = (color, player) => {
+    const nextParticipants = { ...participants, [color]: player };
+    setParticipants(nextParticipants);
+    startNewGame(nextParticipants, false);
+  };
+
+  const handleDifficultyChange = (color, level) => {
+    setDifficulties((current) => ({ ...current, [color]: level }));
+  };
+
+  const beginGame = () => {
+    setIsRunning(true);
+    updateStatus(game, participants, true);
+  };
+
+  const pauseGame = () => {
+    setIsRunning(false);
+    updateStatus(game, participants, false);
+  };
+
+  const requestAIMove = async (currentGame, provider) => {
     setLoading(true);
-    setStatus("🤖 AI חושב על מהלך...");
+    setStatus(`🤖 ${PLAYER_NAMES[provider]} חושב על מהלך...`);
 
     try {
-      const requestBody = {
-        fen: currentGame.fen(),
-        pgn_history: currentGame.history().join(" "),
-        difficulty
-      };
-
-      const response = await axios.post(`${API_URL}/api/move`, requestBody, {
-        headers: {
-          "Content-Type": "application/json"
-        }
+      const response = await fetch(`${API_URL}/api/move`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fen: currentGame.fen(),
+          pgn_history: currentGame.history().join(" "),
+          difficulty: difficulties[currentGame.turn()],
+          provider,
+        }),
       });
-
-      const aiMove = response.data.move || response.data.move_uci || response.data.move_san;
-      if (!aiMove) {
-        throw new Error("לא קיבלנו מהלך מה-server");
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || `שגיאת שרת (${response.status})`);
       }
 
-      const nextGame = new Chess(currentGame.fen());
-      const moveResult = nextGame.move(aiMove, { sloppy: true });
-      if (!moveResult) {
-        throw new Error(`מהלך לא חוקי: ${aiMove}`);
-      }
+      const nextGame = cloneGame(currentGame);
+      const move = moveFromUci(nextGame, data.move_uci || data.move);
+      if (!move) throw new Error("השרת החזיר מהלך לא חוקי");
 
       setGame(nextGame);
-      updateStatus(nextGame);
+      updateStatus(nextGame, participants, true);
     } catch (error) {
       console.error("AI move failed:", error);
-      const serverMessage = error.response?.data?.detail || error.message || "שגיאה ב-AI. נסה שוב.";
-      setStatus(`❌ AI שגיאה: ${serverMessage}`);
+      setStatus(`❌ AI שגיאה: ${error.message}`);
+      setIsRunning(false);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleSquareClick = (square) => {
-    if (loading || gameOver) return;
+  useEffect(() => {
+    const player = participants[game.turn()];
+    if (!isRunning || loading || gameOver || player === "human" || game.isGameOver()) return;
 
-    if (placePeopleMode) {
-      placeOverlayOnSquare(square);
-      return;
-    }
+    const timer = window.setTimeout(() => {
+      requestAIMove(game, player);
+    }, moveDelay);
+
+    return () => window.clearTimeout(timer);
+    // The explicit dependencies cover the state read by requestAIMove.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game, participants, isRunning, loading, gameOver, moveDelay, difficulties]);
+
+  const handleSquareClick = (square) => {
+    const currentColor = game.turn();
+    if (loading || gameOver || !isRunning || participants[currentColor] !== "human") return;
 
     const piece = game.get(square);
-    const isWhitePiece = piece && piece.color === "w";
+    const isPlayerPiece = piece && piece.color === currentColor;
 
     if (!selectedSquare) {
-      if (isWhitePiece) {
+      if (isPlayerPiece) {
         setSelectedSquare(square);
       }
       return;
@@ -191,12 +219,18 @@ function App() {
   };
 
   const makeMove = (from, to) => {
-    const gameCopy = new Chess(game.fen());
-    const move = gameCopy.move({
-      from,
-      to,
-      promotion: "q"
-    });
+    const gameCopy = cloneGame(game);
+    let move;
+    try {
+      move = gameCopy.move({
+        from,
+        to,
+        promotion: "q"
+      });
+    } catch {
+      setStatus("מהלך לא חוקי. בחר מהלך אחר.");
+      return;
+    }
 
     if (!move) {
       setStatus("מהלך לא חוקי. בחר מהלך אחר.");
@@ -204,22 +238,22 @@ function App() {
     }
 
     setGame(gameCopy);
-    updateStatus(gameCopy);
-
-    setTimeout(() => {
-      if (!gameCopy.isGameOver()) {
-        requestAIMove(gameCopy);
-      }
-    }, 500);
+    updateStatus(gameCopy, participants, true);
   };
 
   const startDrag = (e, fromSquare, pieceChar) => {
     e.stopPropagation();
-    if (loading || gameOver) return;
+    const piece = game.get(fromSquare);
+    const currentColor = game.turn();
+    if (loading || gameOver || !isRunning || participants[currentColor] !== "human" || !piece || piece.color !== currentColor) return;
     setDragFrom(fromSquare);
     setDraggingPiece(pieceChar);
     setDragPos({ x: e.clientX, y: e.clientY });
-    try { e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId); } catch (err) {}
+    try {
+      e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId);
+    } catch {
+      // Pointer capture is optional on older browsers.
+    }
   };
 
   const onPointerMove = (e) => {
@@ -262,12 +296,14 @@ function App() {
       window.removeEventListener('pointerup', endDrag);
       window.removeEventListener('pointercancel', endDrag);
     };
+    // Pointer handlers are intentionally rebound only when dragging starts or ends.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draggingPiece]);
 
   const renderBoard = () => {
     const board = [];
-    const files = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    const ranks = ["8", "7", "6", "5", "4", "3", "2", "1"];
+    const files = humanColor === "w" ? ["a", "b", "c", "d", "e", "f", "g", "h"] : ["h", "g", "f", "e", "d", "c", "b", "a"];
+    const ranks = humanColor === "w" ? ["8", "7", "6", "5", "4", "3", "2", "1"] : ["1", "2", "3", "4", "5", "6", "7", "8"];
 
     const pieces = {
       K: "♔",
@@ -300,23 +336,12 @@ function App() {
           >
             {piece && (
               <span
-                className="piece"
+                className={`piece ${piece.color === "w" ? "white" : "black"}`}
                 onPointerDown={(e) => startDrag(e, square, piece.color === "w" ? pieces[piece.type.toUpperCase()] : pieces[piece.type])}
               >
                 {piece.color === "w" ? pieces[piece.type.toUpperCase()] : pieces[piece.type]}
               </span>
             )}
-                {/* overlays placed on this square */}
-                {overlays.filter(o => o.square === square).map(o => (
-                  <img
-                    key={o.id}
-                    src="/people.png"
-                    alt="people"
-                    className="overlay-img"
-                    onPointerDown={(e) => startOverlayDrag(e, o.id, square)}
-                    draggable={false}
-                  />
-                ))}
           </div>
         );
       }
@@ -325,17 +350,38 @@ function App() {
     return board;
   };
 
+  const boardBottomColor = humanColor;
+  const boardTopColor = humanColor === "w" ? "b" : "w";
+  const renderPlayerBanner = (color) => {
+    const colorLabel = color === "w" ? "לבן" : "שחור";
+    const isCurrentTurn = !gameOver && game.turn() === color;
+    return (
+      <div className={`board-player ${isCurrentTurn ? "current-turn" : ""}`}>
+        <span className={`color-dot ${color === "w" ? "white-dot" : "black-dot"}`} />
+        <span className="board-player-name">{PLAYER_NAMES[participants[color]]}</span>
+        <span className="board-player-color">{colorLabel}</span>
+        {isCurrentTurn && (
+          <span className="turn-badge">{isRunning ? "משחק עכשיו" : "התור שלו — מושהה"}</span>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="app-container">
       <header className="app-header">
-        <h1>♟️ שחמט נגד לוח מקומי</h1>
-        <p className="subtitle">משחקת כלבן, ה-AI משחק בשחור</p>
+        <h1>♟️ זירת השחמט של ה-AI</h1>
+        <p className="subtitle">אדם מול AI או קרב בין Gemini, Grok, Claude ו-ChatGPT</p>
       </header>
 
       <main className="app-main">
         <section className="game-section">
-          <div className="board-wrapper">
-            <div className="board-container">{renderBoard()}</div>
+          <div className="board-stage">
+            {renderPlayerBanner(boardTopColor)}
+            <div className="board-wrapper" ref={dragContainerRef}>
+              <div className="board-container">{renderBoard()}</div>
+            </div>
+            {renderPlayerBanner(boardBottomColor)}
           </div>
 
           <section className="controls-section">
@@ -344,80 +390,115 @@ function App() {
               <p className="status-text">{status}</p>
             </div>
 
-            <div className="difficulty-control">
-              <div className="difficulty-label">רמת קושי</div>
-              <select
-                className="difficulty-select"
-                value={difficulty}
-                onChange={(e) => setDifficulty(e.target.value)}
-                disabled={loading}
-              >
-                <option value="easy">קל</option>
-                <option value="medium">בינוני</option>
-                <option value="hard">קשה</option>
-              </select>
+            <div className="provider-statuses" aria-label="מצב ספקי AI">
+              {providers.map((provider) => (
+                <span className={`provider-pill ${provider.enabled ? "ready" : "missing"}`} key={provider.id}>
+                  {provider.label}: {provider.enabled ? "מוכן" : "חסר מפתח"}
+                </span>
+              ))}
             </div>
 
-            <div style={{ display: 'flex', gap: 8, marginTop: 12, alignItems: 'center' }}>
-              <button className="new-game-btn" onClick={togglePeople} style={{ padding: '8px 12px', fontSize: '0.95rem' }}>
-                {showPeople ? 'הסתר משתתפים' : 'הראה משתתפים'}
-              </button>
-              <button className="new-game-btn" onClick={nextCaption} style={{ padding: '8px 12px', fontSize: '0.95rem' }}>
-                החליף כיתוב
-              </button>
-              <button className="new-game-btn" onClick={togglePlaceMode} style={{ padding: '8px 12px', fontSize: '0.95rem' }}>
-                {placePeopleMode ? 'ביטול הטמעה' : 'הטמע על הלוח'}
-              </button>
-              <button className="new-game-btn" onClick={() => setOverlays([])} style={{ padding: '8px 12px', fontSize: '0.95rem' }}>
-                נקה מהלוח
-              </button>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button className="new-game-btn" onClick={() => addSticker('😂')} style={{ padding: '8px 10px' }}>😂</button>
-                <button className="new-game-btn" onClick={() => addSticker('🔥')} style={{ padding: '8px 10px' }}>🔥</button>
-                <button className="new-game-btn" onClick={() => addSticker('🍺')} style={{ padding: '8px 10px' }}>🍺</button>
-              </div>
-            </div>
-
-            {showPeople && (
-              <div className="people-card" style={{ marginTop: 14 }}>
-                <div className="people-inner">
-                  <img src="/people.png" alt="משתתפים" className="people-img" />
-                  <div className="speech-bubble">{captions[captionIdx]}</div>
-                  {stickers.map((st) => (
-                    <span
-                      key={st.id}
-                      className="sticker"
-                      style={{ left: `${st.left}%`, top: `${st.top}%` }}
-                    >
-                      {st.emoji}
-                    </span>
-                  ))}
-                </div>
-                <div style={{ marginTop: 8, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>שמור את התמונה ב-UI/frontend/public/people.png</div>
-              </div>
+            {providerError && (
+              <p className="connection-error">⚠️ {providerError}. ודא ששרת ה-backend פועל.</p>
             )}
 
             {loading && (
-              <div className="loading-indicator">
-                <div className="spinner"></div>
-                <p>חכה לתור ה-AI...</p>
+              <div className="loading-indicator compact">
+                <div className="spinner" />
+                <p>ממתינים למהלך...</p>
               </div>
             )}
 
-            <button
-              className="new-game-btn"
-              onClick={resetGame}
-              disabled={loading}
-            >
-              🔄 משחק חדש
-            </button>
+            <div className="game-actions">
+              {!isRunning ? (
+                <button className="new-game-btn" onClick={beginGame} disabled={loading || gameOver}>
+                  ▶️ התחל / המשך
+                </button>
+              ) : (
+                <button className="new-game-btn secondary" onClick={pauseGame}>
+                  ⏸️ השהה
+                </button>
+              )}
+
+              <button className="new-game-btn secondary" onClick={resetGame} disabled={loading}>
+                🔄 משחק חדש
+              </button>
+            </div>
 
             {gameOver && (
               <div className="game-over-box">
                 <p>המשחק הסתיים!</p>
               </div>
             )}
+
+            <div className="match-summary">
+              <span>לבן: {PLAYER_NAMES[participants.w]}</span>
+              <span>נגד</span>
+              <span>שחור: {PLAYER_NAMES[participants.b]}</span>
+            </div>
+
           </section>
+        </section>
+
+        <section className="history-player-setup">
+          <h3>בחירת שחקנים</h3>
+          <div className="participant-grid">
+            {[["w", "לבן"], ["b", "שחור"]].map(([color, label]) => (
+              <div className="participant-card" key={color}>
+                <span className={`color-dot ${color === "w" ? "white-dot" : "black-dot"}`} />
+                <span className="participant-label">מי משחק ב{label}?</span>
+                <select
+                  className="difficulty-select"
+                  aria-label={`בחירת שחקן ${label}`}
+                  value={participants[color]}
+                  onChange={(event) => handleParticipantChange(color, event.target.value)}
+                  disabled={loading}
+                >
+                  {PLAYER_OPTIONS.map((option) => {
+                    const provider = providers.find((item) => item.id === option.id);
+                    const enabled = option.id === "human" || Boolean(provider?.enabled);
+                    return (
+                      <option key={option.id} value={option.id} disabled={!enabled}>
+                        {option.label}{enabled ? "" : " — חסר מפתח"}
+                      </option>
+                    );
+                  })}
+                </select>
+                {participants[color] !== "human" && (
+                  <span className="player-level-control">
+                    <span className="difficulty-label">רמת {PLAYER_NAMES[participants[color]]}</span>
+                    <select
+                      className="difficulty-select"
+                      aria-label={`רמת ${PLAYER_NAMES[participants[color]]} בצבע ${label}`}
+                      value={difficulties[color]}
+                      onChange={(event) => handleDifficultyChange(color, event.target.value)}
+                      disabled={loading}
+                    >
+                      <option value="easy">קל</option>
+                      <option value="medium">בינוני</option>
+                      <option value="hard">קשה</option>
+                    </select>
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="settings-row">
+            <label className="difficulty-control">
+              <span className="difficulty-label">זמן בין מהלכים</span>
+              <select
+                className="difficulty-select"
+                value={moveDelay}
+                onChange={(event) => setMoveDelay(Number(event.target.value))}
+                disabled={loading}
+              >
+                <option value={350}>מהיר</option>
+                <option value={900}>רגיל</option>
+                <option value={1800}>איטי</option>
+              </select>
+            </label>
+          </div>
         </section>
 
         <section className="history-section">
@@ -427,13 +508,24 @@ function App() {
               {history.length === 0 ? (
                 <p className="empty-history">אין מהלכים עדיין</p>
               ) : (
-                <div className="moves-grid">
-                  {history.map((move, idx) => (
-                    <span key={idx} className="move-item">
-                      {idx + 1}. {move}
-                    </span>
-                  ))}
-                </div>
+                <table className="moves-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>לבן</th>
+                      <th>שחור</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Array.from({ length: Math.ceil(history.length / 2) }, (_, rowIdx) => (
+                      <tr key={rowIdx}>
+                        <td>{rowIdx + 1}</td>
+                        <td>{history[rowIdx * 2]}</td>
+                        <td>{history[rowIdx * 2 + 1] || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               )}
             </div>
           </div>
@@ -449,16 +541,8 @@ function App() {
         </div>
       )}
 
-      {overlayDragId && (() => {
-        const ov = overlays.find(o => o.id === overlayDragId);
-        if (!ov) return null;
-        return (
-          <img src="/people.png" className="overlay-floating" style={{ left: overlayDragPos.x, top: overlayDragPos.y }} alt="overlay" />
-        );
-      })()}
-
       <footer className="app-footer">
-        <p>Powered by Local AI • שחמט עם בינה מלאכותית</p>
+        <p>Powered by Gemini • Grok • Claude • ChatGPT</p>
       </footer>
     </div>
   );

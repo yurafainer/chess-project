@@ -2,6 +2,26 @@
 from fastapi.middleware.cors import CORSMiddleware
 import chess
 import random
+import os
+
+try:
+    import truststore
+
+    # Use the native Windows certificate store. This also lets Windows fetch
+    # missing intermediate certificates on managed/corporate networks.
+    truststore.inject_into_ssl()
+except ImportError:
+    # Standard OpenSSL/certifi verification remains active on deployments
+    # where truststore is not installed.
+    pass
+
+from ai_providers import (
+    PROVIDER_LABELS,
+    ProviderConfigurationError,
+    ProviderResponseError,
+    provider_statuses,
+    select_remote_move,
+)
 
 app = FastAPI(title="Chess AI Arena API")
 
@@ -10,6 +30,11 @@ origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
+origins.extend(
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -109,6 +134,11 @@ def read_root():
     return {'message': 'Welcome to the Chess AI Arena Server!'}
 
 
+@app.get('/api/providers')
+def get_providers():
+    return {'providers': provider_statuses()}
+
+
 @app.post('/api/move')
 async def make_ai_move(request: Request):
     try:
@@ -141,10 +171,14 @@ async def make_ai_move(request: Request):
             'detail': 'Game is already over.'
         }
 
-    # read optional difficulty setting from request body
-    difficulty = None
-    if isinstance(body, dict):
-        difficulty = body.get("difficulty") or body.get("level")
+    provider = body.get("provider", "local")
+    if not isinstance(provider, str):
+        raise HTTPException(status_code=400, detail="'provider' must be a string.")
+    provider = provider.strip().lower()
+    if provider not in PROVIDER_LABELS:
+        raise HTTPException(status_code=400, detail=f"Unknown AI provider: {provider}")
+
+    difficulty = body.get("difficulty") or body.get("level")
 
     # map difficulty to a search depth default
     depth_map = {"easy": 1, "medium": 2, "hard": 3}
@@ -152,15 +186,38 @@ async def make_ai_move(request: Request):
     if isinstance(difficulty, str) and difficulty.lower() in depth_map:
         depth = depth_map[difficulty.lower()]
 
+    model = 'minimax'
     try:
-        ai_move = select_local_ai_move(board, depth=depth, difficulty=difficulty)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f'Local AI failed to choose a move: {str(e)}')
+        if provider == 'local':
+            ai_move = select_local_ai_move(board, depth=depth, difficulty=difficulty)
+        else:
+            provider_result = await select_remote_move(
+                provider,
+                board,
+                pgn_history,
+                difficulty if isinstance(difficulty, str) else 'medium',
+            )
+            ai_move = provider_result.move
+            model = provider_result.model
+    except ProviderConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ProviderResponseError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f'{PROVIDER_LABELS[provider]} failed to choose a move.',
+        ) from exc
+
+    result_board = board.copy()
+    result_board.push(ai_move)
 
     return {
-        'game_over': board.is_game_over(),
+        'game_over': result_board.is_game_over(),
         'move': ai_move.uci(),
         'move_uci': ai_move.uci(),
         'move_san': board.san(ai_move),
         'difficulty': difficulty or 'medium',
+        'provider': provider,
+        'model': model,
     }

@@ -11,6 +11,8 @@
         "/^c:/Projects/chess-project/\\.venv/Scripts/python\\.exe -m pip install --trusted-host pypi\\.org --trusted-host files\\.pythonhosted\\.org chess$/": {
             "approve": true,
             "matchCommandLine": true
-        }
+        },
+        "npm run build": true,
+        "git remote": true
     }
 }
