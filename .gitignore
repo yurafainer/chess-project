@@ -9,6 +9,7 @@ UI/frontend/node_modules/
 __pycache__/
 *.pyc
 dist/
+static/
 *.log
 tournament_results.json
 tournament_results.json.tmp
