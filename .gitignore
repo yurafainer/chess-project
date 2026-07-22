@@ -10,6 +10,8 @@ __pycache__/
 *.pyc
 dist/
 *.log
+tournament_results.json
+tournament_results.json.tmp
 
 # Local GitHub/deployment utilities (not part of the application)
 gh_cli/

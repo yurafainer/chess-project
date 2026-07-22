@@ -2,12 +2,29 @@ import asyncio
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import chess
 import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+
+
+def load_local_env(path: Path | None = None) -> None:
+    """Load ignored local secrets without overriding deployment variables."""
+    env_path = path or Path(__file__).with_name(".env")
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        os.environ.setdefault(name.strip(), value.strip().strip("\"'"))
+
+
+load_local_env()
 
 
 SYSTEM_INSTRUCTION = (
