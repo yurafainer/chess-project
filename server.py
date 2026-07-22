@@ -29,6 +29,7 @@ app = FastAPI(title="Chess AI Arena API")
 origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://yurafainer.github.io",
 ]
 origins.extend(
     origin.strip()
