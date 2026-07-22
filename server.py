@@ -1,8 +1,11 @@
 ﻿from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import chess
 import random
 import os
+from pathlib import Path
 
 try:
     import truststore
@@ -24,6 +27,7 @@ from ai_providers import (
 )
 
 app = FastAPI(title="Chess AI Arena API")
+STATIC_DIR = Path(__file__).with_name("static")
 
 # רשימת הכתובות המורשות לגשת לשרת זה
 origins = [
@@ -132,6 +136,9 @@ def select_local_ai_move(board: chess.Board, depth: int = 2, difficulty: str | N
 
 @app.get('/')
 def read_root():
+    index_file = STATIC_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
     return {'message': 'Welcome to the Chess AI Arena Server!'}
 
 
@@ -222,3 +229,16 @@ async def make_ai_move(request: Request):
         'provider': provider,
         'model': model,
     }
+
+
+if STATIC_DIR.is_dir():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def serve_spa(path: str):
+        requested_file = (STATIC_DIR / path).resolve()
+        if STATIC_DIR.resolve() in requested_file.parents and requested_file.is_file():
+            return FileResponse(requested_file)
+        return FileResponse(STATIC_DIR / "index.html")
