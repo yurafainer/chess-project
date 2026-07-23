@@ -1,550 +1,1239 @@
-﻿import React, { useState, useRef, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
+import { Chessboard } from "react-chessboard";
+import axios from "axios";
+import { useStockfish } from "./hooks/useStockfish";
 import "./App.css";
 
-const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+const API_URL =
+  import.meta.env.VITE_API_URL ??
+  (import.meta.env.DEV ? "http://localhost:8000" : "");
 
-const PLAYER_OPTIONS = [
-  { id: "human", label: "אדם" },
-  { id: "local", label: "ChatGPT" },
-  { id: "gemini", label: "Gemini" },
-  { id: "grok", label: "Grok" },
-  { id: "claude", label: "Claude" },
+const defaultSetup = {
+  whitePlayer: "human",
+  blackPlayer: "ai",
+  whiteAiProvider: "stockfish",
+  blackAiProvider: "stockfish",
+  difficulty: "medium",
+  moveDelay: 800,
+};
+
+const aiOptions = [
+  { key: "stockfish", label: "Stockfish 18" },
+  { key: "chatgpt", label: "ChatGPT" },
+  { key: "gemini", label: "Gemini" },
+  { key: "claude", label: "Claude" },
+  { key: "grok", label: "Grok" },
+  { key: "openrouter", label: "OpenRouter Free" },
+  { key: "deepseek", label: "DeepSeek" },
+  { key: "qwen", label: "Qwen" },
 ];
 
-const PLAYER_NAMES = Object.fromEntries(PLAYER_OPTIONS.map((option) => [option.id, option.label]));
+const defaultTournamentSetup = {
+  participants: ["stockfish"],
+  difficulty: "medium",
+  gamesPerPairing: 1,
+  concurrency: 2,
+  moveDelay: 100,
+};
 
-function cloneGame(board) {
-  const clone = new Chess();
-  const pgn = board.pgn();
-
-  if (pgn) {
-    clone.loadPgn(pgn);
+const createSchedule = (participants, gamesPerPairing) => {
+  const matches = [];
+  for (let first = 0; first < participants.length; first += 1) {
+    for (let second = first + 1; second < participants.length; second += 1) {
+      for (let gameNumber = 0; gameNumber < gamesPerPairing; gameNumber += 1) {
+        const reverseColors = gameNumber % 2 === 1;
+        matches.push({
+          white: reverseColors ? participants[second] : participants[first],
+          black: reverseColors ? participants[first] : participants[second],
+          pairingGame: gameNumber + 1,
+        });
+      }
+    }
   }
-
-  return clone;
-}
-
-function moveFromUci(game, uci) {
-  if (typeof uci !== "string" || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) {
-    return null;
-  }
-  try {
-    return game.move({
-      from: uci.slice(0, 2),
-      to: uci.slice(2, 4),
-      promotion: uci.slice(4, 5) || "q",
-    });
-  } catch {
-    return null;
-  }
-}
+  return matches;
+};
 
 function App() {
-  const [game, setGame] = React.useState(new Chess());
-  const [history, setHistory] = useState([]);
-  const [status, setStatus] = useState("תורך! (לבן)");
-  const [loading, setLoading] = useState(false);
-  const [gameOver, setGameOver] = useState(false);
-  const [selectedSquare, setSelectedSquare] = useState(null);
-  const [difficulties, setDifficulties] = useState({ w: "medium", b: "medium" });
-  const [participants, setParticipants] = useState({ w: "human", b: "local" });
-  const [providers, setProviders] = useState([
-    { id: "local", label: "ChatGPT", enabled: true, model: "minimax" },
-  ]);
-  const [providerError, setProviderError] = useState("");
-  const [isRunning, setIsRunning] = useState(true);
-  const [moveDelay, setMoveDelay] = useState(900);
-  const [draggingPiece, setDraggingPiece] = useState(null);
-  const [dragFrom, setDragFrom] = useState(null);
-  const [dragPos, setDragPos] = useState({ x: 0, y: 0 });
-  const dragContainerRef = useRef(null);
-
-  const humanColor = participants.w === "human" ? "w" : participants.b === "human" ? "b" : "w";
+  const [screen, setScreen] = useState("home");
+  const [setup, setSetup] = useState(defaultSetup);
+  const [game, setGame] = useState(() => new Chess());
+  const [gameHistory, setGameHistory] = useState([]);
+  const [status, setStatus] = useState("המשחק מוכן. תור הלבן.");
+  const [isLoading, setIsLoading] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [boardWidth, setBoardWidth] = useState(560);
+  const [providers, setProviders] = useState([]);
+  const [providersError, setProvidersError] = useState("");
+  const [providerAvailability, setProviderAvailability] = useState({
+    stockfish: { status: "available", detail: "פועל מקומית בדפדפן" },
+  });
+  const [isCheckingProviders, setIsCheckingProviders] = useState(false);
+  const [tournamentSetup, setTournamentSetup] = useState(defaultTournamentSetup);
+  const [tournament, setTournament] = useState(null);
+  const [selectedTournamentGame, setSelectedTournamentGame] = useState(null);
+  const tournamentMovesInFlight = useRef(new Set());
+  const { getBestMoveForGame } = useStockfish();
 
   useEffect(() => {
-    let active = true;
-
-    fetch(`${API_URL}/api/providers`)
-      .then(async (response) => {
-        if (!response.ok) throw new Error("לא ניתן לקרוא את מצב ספקי ה-AI");
-        return response.json();
-      })
-      .then((data) => {
-        if (!active) return;
-        setProviders(Array.isArray(data.providers) ? data.providers : []);
-        setProviderError("");
-      })
-      .catch((error) => {
-        if (!active) return;
-        setProviderError(error.message);
-      });
-
-    return () => {
-      active = false;
+    const updateBoardWidth = () => {
+      setBoardWidth(Math.min(560, Math.max(280, window.innerWidth - 40)));
     };
+
+    updateBoardWidth();
+    window.addEventListener("resize", updateBoardWidth);
+    return () => window.removeEventListener("resize", updateBoardWidth);
   }, []);
 
-  const updateStatus = (board, roster = participants, running = isRunning) => {
-    setHistory(board.history());
+  useEffect(() => {
+    axios
+      .get(`${API_URL}/api/providers`)
+      .then((response) => {
+        setProviders(response.data.providers ?? []);
+        setProvidersError("");
+      })
+      .catch(() => {
+        setProviders([]);
+        setProvidersError("שרת ה-AI אינו זמין כרגע.");
+      });
+  }, []);
 
-    if (board.isCheckmate()) {
-      const winner = board.turn() === "w" ? "שחור" : "לבן";
-      setStatus(`מט! ${winner} ניצח!`);
-      setGameOver(true);
-      setIsRunning(false);
-      return;
-    }
-    if (board.isDraw()) {
-      setStatus("תיקו!");
-      setGameOver(true);
-      setIsRunning(false);
-      return;
-    }
+  const providerConfigured = (provider) =>
+    provider === "stockfish" ||
+    providers.some((item) => item.key === provider && item.configured);
 
-    const colorLabel = board.turn() === "w" ? "לבן" : "שחור";
-    const player = roster[board.turn()];
-    const checkPrefix = board.inCheck() ? "⚠️ שח! " : "";
-    if (!running) {
-      setStatus(`${checkPrefix}המשחק מושהה`);
-    } else if (player === "human") {
-      setStatus(`${checkPrefix}תור ${colorLabel} — אדם`);
+  const providerLabel = (key, label) => {
+    if (providers.some((item) => item.key === key && !item.configured)) {
+      return `${label} — לא מוגדר`;
+    }
+    const status = providerAvailability[key]?.status;
+    if (status === "checking") return `${label} — בודק...`;
+    if (status === "available") return `${label} ✓`;
+    if (status === "unavailable") return `${label} — לא זמין`;
+    return `${label} — טרם נבדק`;
+  };
+
+  const providerAvailable = (provider) =>
+    provider === "stockfish" ||
+    (
+      providerConfigured(provider) &&
+      providerAvailability[provider]?.status === "available"
+    );
+
+  const checkProviders = async () => {
+    setIsCheckingProviders(true);
+    let providerList = providers;
+    if (providerList.length === 0) {
+      try {
+        const response = await axios.get(`${API_URL}/api/providers`, {
+          timeout: 10_000,
+        });
+        providerList = response.data.providers ?? [];
+        setProviders(providerList);
+        setProvidersError("");
+      } catch {
+        setProvidersError("שרת ה-AI אינו זמין. לא ניתן לבצע בדיקה.");
+        setIsCheckingProviders(false);
+        return;
+      }
+    }
+    const configuredProviders = providerList.filter((item) => item.configured);
+    setProviderAvailability((current) => ({
+      ...current,
+      ...Object.fromEntries(
+        configuredProviders.map((item) => [
+          item.key,
+          { status: "checking", detail: "בודק חיבור..." },
+        ]),
+      ),
+    }));
+
+    await Promise.all(
+      configuredProviders.map(async (item) => {
+        try {
+          const response = await axios.post(
+            `${API_URL}/api/providers/check`,
+            { provider: item.key },
+            { timeout: 35_000 },
+          );
+          setProviderAvailability((current) => ({
+            ...current,
+            [item.key]: {
+              status: response.data.available ? "available" : "unavailable",
+              detail: response.data.available
+                ? `זמין · ${response.data.latency_ms}ms`
+                : response.data.detail,
+            },
+          }));
+        } catch (error) {
+          setProviderAvailability((current) => ({
+            ...current,
+            [item.key]: {
+              status: "unavailable",
+              detail:
+                error.response?.data?.detail ??
+                "לא ניתן להתחבר לשרת הבדיקה.",
+            },
+          }));
+        }
+      }),
+    );
+    setIsCheckingProviders(false);
+  };
+
+  const updateSetup = (field, value) => {
+    setSetup((current) => ({ ...current, [field]: value }));
+  };
+
+  const updateGameStatus = useCallback((currentGame) => {
+    setGameHistory(currentGame.history());
+
+    if (currentGame.isCheckmate()) {
+      setStatus("מט! המשחק הסתיים.");
+    } else if (currentGame.isDraw()) {
+      setStatus("תיקו.");
+    } else if (currentGame.inCheck()) {
+      setStatus("שח!");
     } else {
-      setStatus(`${checkPrefix}${PLAYER_NAMES[player]} חושב...`);
+      setStatus(currentGame.turn() === "w" ? "תור הלבן" : "תור השחור");
+    }
+  }, []);
+
+  const requestAIMove = useCallback(async (
+    currentGame,
+    provider,
+    difficulty,
+    engineKey = "main",
+  ) => {
+    if (provider === "stockfish") {
+      return getBestMoveForGame(currentGame.fen(), difficulty, engineKey);
+    }
+
+    const response = await axios.post(`${API_URL}/api/move`, {
+      fen: currentGame.fen(),
+      pgn_history: currentGame.history().join(" "),
+      provider,
+      difficulty,
+    }, {
+      timeout: 20_000,
+    });
+    return response.data.move ?? response.data.move_san ?? response.data.move_uci;
+  }, [getBestMoveForGame]);
+
+  const triggerAIMove = useCallback(async (currentGame) => {
+    const activeProvider =
+      currentGame.turn() === "w" ? setup.whiteAiProvider : setup.blackAiProvider;
+
+    setIsLoading(true);
+    setStatus(`${activeProvider.toUpperCase()} חושב על המהלך הבא...`);
+
+    try {
+      if (setup.moveDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, setup.moveDelay));
+      }
+
+      const gameCopy = new Chess();
+      gameCopy.loadPgn(currentGame.pgn());
+      const aiMove = await requestAIMove(
+        currentGame,
+        activeProvider,
+        setup.difficulty,
+      );
+
+      const moveResult = gameCopy.move(aiMove);
+
+      if (!moveResult) {
+        setStatus("ה-AI החזיר מהלך לא חוקי.");
+        return;
+      }
+
+      setGame(gameCopy);
+      updateGameStatus(gameCopy);
+    } catch (error) {
+      console.error("Error fetching AI move:", error);
+      const detail = error.response?.data?.detail;
+      setStatus(
+        detail
+          ? `${activeProvider.toUpperCase()} אינו זמין: ${detail}`
+          : `${activeProvider.toUpperCase()} לא הצליח לחשב מהלך. לא בוצע מעבר ל-Stockfish.`,
+      );
+      setIsPaused(true);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [requestAIMove, setup.blackAiProvider, setup.difficulty, setup.moveDelay, setup.whiteAiProvider, updateGameStatus]);
+
+  useEffect(() => {
+    if (screen !== "game" || isPaused || isLoading || game.isGameOver()) return;
+
+    const activePlayer = game.turn() === "w" ? setup.whitePlayer : setup.blackPlayer;
+    if (activePlayer !== "ai") return;
+
+    const timer = window.setTimeout(() => triggerAIMove(game), 0);
+    return () => window.clearTimeout(timer);
+  }, [game, isLoading, isPaused, screen, setup.blackPlayer, setup.whitePlayer, triggerAIMove]);
+
+  const onDrop = (sourceSquare, targetSquare) => {
+    if (isLoading || isPaused || game.isGameOver()) return false;
+
+    const gameCopy = new Chess();
+    gameCopy.loadPgn(game.pgn());
+
+    try {
+      const move = gameCopy.move({
+        from: sourceSquare,
+        to: targetSquare,
+        promotion: "q",
+      });
+
+      if (!move) return false;
+
+      setGame(gameCopy);
+      updateGameStatus(gameCopy);
+
+      return true;
+    } catch {
+      return false;
     }
   };
 
-  const startNewGame = (roster = participants, runImmediately = false) => {
+  const resetGame = () => {
     const newGame = new Chess();
     setGame(newGame);
-    setHistory([]);
-    setLoading(false);
-    setGameOver(false);
-    setSelectedSquare(null);
-    setIsRunning(runImmediately);
-    updateStatus(newGame, roster, runImmediately);
+    setGameHistory([]);
+    setStatus("משחק חדש התחיל. תור הלבן.");
+    setIsLoading(false);
+    setIsPaused(false);
   };
 
-  const resetGame = () => startNewGame(participants, false);
-
-  const handleParticipantChange = (color, player) => {
-    const nextParticipants = { ...participants, [color]: player };
-    setParticipants(nextParticipants);
-    startNewGame(nextParticipants, false);
+  const startGame = () => {
+    resetGame();
+    setScreen("game");
   };
 
-  const handleDifficultyChange = (color, level) => {
-    setDifficulties((current) => ({ ...current, [color]: level }));
+  const toggleTournamentParticipant = (provider) => {
+    setTournamentSetup((current) => {
+      const selected = current.participants.includes(provider);
+      return {
+        ...current,
+        participants: selected
+          ? current.participants.filter((item) => item !== provider)
+          : [...current.participants, provider],
+      };
+    });
   };
 
-  const beginGame = () => {
-    setIsRunning(true);
-    updateStatus(game, participants, true);
-  };
-
-  const pauseGame = () => {
-    setIsRunning(false);
-    updateStatus(game, participants, false);
-  };
-
-  const requestAIMove = async (currentGame, provider) => {
-    setLoading(true);
-    setStatus(`🤖 ${PLAYER_NAMES[provider]} חושב על מהלך...`);
-
-    try {
-      const response = await fetch(`${API_URL}/api/move`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fen: currentGame.fen(),
-          pgn_history: currentGame.history().join(" "),
-          difficulty: difficulties[currentGame.turn()],
-          provider,
-        }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data.detail || `שגיאת שרת (${response.status})`);
-      }
-
-      const nextGame = cloneGame(currentGame);
-      const move = moveFromUci(nextGame, data.move_uci || data.move);
-      if (!move) throw new Error("השרת החזיר מהלך לא חוקי");
-
-      setGame(nextGame);
-      updateStatus(nextGame, participants, true);
-    } catch (error) {
-      console.error("AI move failed:", error);
-      setStatus(`❌ AI שגיאה: ${error.message}`);
-      setIsRunning(false);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    const player = participants[game.turn()];
-    if (!isRunning || loading || gameOver || player === "human" || game.isGameOver()) return;
-
-    const timer = window.setTimeout(() => {
-      requestAIMove(game, player);
-    }, moveDelay);
-
-    return () => window.clearTimeout(timer);
-    // The explicit dependencies cover the state read by requestAIMove.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [game, participants, isRunning, loading, gameOver, moveDelay, difficulties]);
-
-  const handleSquareClick = (square) => {
-    const currentColor = game.turn();
-    if (loading || gameOver || !isRunning || participants[currentColor] !== "human") return;
-
-    const piece = game.get(square);
-    const isPlayerPiece = piece && piece.color === currentColor;
-
-    if (!selectedSquare) {
-      if (isPlayerPiece) {
-        setSelectedSquare(square);
-      }
-      return;
-    }
-
-    if (selectedSquare === square) {
-      setSelectedSquare(null);
-      return;
-    }
-
-    makeMove(selectedSquare, square);
-    setSelectedSquare(null);
-  };
-
-  const makeMove = (from, to) => {
-    const gameCopy = cloneGame(game);
-    let move;
-    try {
-      move = gameCopy.move({
-        from,
-        to,
-        promotion: "q"
-      });
-    } catch {
-      setStatus("מהלך לא חוקי. בחר מהלך אחר.");
-      return;
-    }
-
-    if (!move) {
-      setStatus("מהלך לא חוקי. בחר מהלך אחר.");
-      return;
-    }
-
-    setGame(gameCopy);
-    updateStatus(gameCopy, participants, true);
-  };
-
-  const startDrag = (e, fromSquare, pieceChar) => {
-    e.stopPropagation();
-    const piece = game.get(fromSquare);
-    const currentColor = game.turn();
-    if (loading || gameOver || !isRunning || participants[currentColor] !== "human" || !piece || piece.color !== currentColor) return;
-    setDragFrom(fromSquare);
-    setDraggingPiece(pieceChar);
-    setDragPos({ x: e.clientX, y: e.clientY });
-    try {
-      e.target.setPointerCapture && e.target.setPointerCapture(e.pointerId);
-    } catch {
-      // Pointer capture is optional on older browsers.
-    }
-  };
-
-  const onPointerMove = (e) => {
-    if (!draggingPiece) return;
-    setDragPos({ x: e.clientX, y: e.clientY });
-  };
-
-  const endDrag = (e) => {
-    if (!draggingPiece) return;
-    // find the square under pointer
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    let sq = null;
-    if (el) {
-      const squareEl = el.closest && el.closest('[data-square]');
-      if (squareEl) sq = squareEl.getAttribute('data-square');
-    }
-
-    if (sq && dragFrom) {
-      makeMove(dragFrom, sq);
-    }
-
-    setDraggingPiece(null);
-    setDragFrom(null);
-    setDragPos({ x: 0, y: 0 });
-  };
-
-  useEffect(() => {
-    if (draggingPiece) {
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', endDrag);
-      window.addEventListener('pointercancel', endDrag);
-    } else {
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', endDrag);
-      window.removeEventListener('pointercancel', endDrag);
-    }
-
-    return () => {
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', endDrag);
-      window.removeEventListener('pointercancel', endDrag);
-    };
-    // Pointer handlers are intentionally rebound only when dragging starts or ends.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draggingPiece]);
-
-  const renderBoard = () => {
-    const board = [];
-    const files = humanColor === "w" ? ["a", "b", "c", "d", "e", "f", "g", "h"] : ["h", "g", "f", "e", "d", "c", "b", "a"];
-    const ranks = humanColor === "w" ? ["8", "7", "6", "5", "4", "3", "2", "1"] : ["1", "2", "3", "4", "5", "6", "7", "8"];
-
-    const pieces = {
-      K: "♔",
-      Q: "♕",
-      R: "♖",
-      B: "♗",
-      N: "♘",
-      P: "♙",
-      k: "♚",
-      q: "♛",
-      r: "♜",
-      b: "♝",
-      n: "♞",
-      p: "♟"
-    };
-
-        for (let rankIdx = 0; rankIdx < 8; rankIdx++) {
-      for (let fileIdx = 0; fileIdx < 8; fileIdx++) {
-        const square = files[fileIdx] + ranks[rankIdx];
-        const piece = game.get(square);
-        const isLight = (rankIdx + fileIdx) % 2 === 0;
-        const isSelected = selectedSquare === square;
-
-        board.push(
-          <div
-            key={square}
-            data-square={square}
-            className={`board-square ${isLight ? "light" : "dark"} ${isSelected ? "selected" : ""}`}
-            onClick={() => handleSquareClick(square)}
-          >
-            {piece && (
-              <span
-                className={`piece ${piece.color === "w" ? "white" : "black"}`}
-                onPointerDown={(e) => startDrag(e, square, piece.color === "w" ? pieces[piece.type.toUpperCase()] : pieces[piece.type])}
-              >
-                {piece.color === "w" ? pieces[piece.type.toUpperCase()] : pieces[piece.type]}
-              </span>
-            )}
-          </div>
-        );
-      }
-    }
-
-    return board;
-  };
-
-  const boardBottomColor = humanColor;
-  const boardTopColor = humanColor === "w" ? "b" : "w";
-  const renderPlayerBanner = (color) => {
-    const colorLabel = color === "w" ? "לבן" : "שחור";
-    const isCurrentTurn = !gameOver && game.turn() === color;
-    return (
-      <div className={`board-player ${isCurrentTurn ? "current-turn" : ""}`}>
-        <span className={`color-dot ${color === "w" ? "white-dot" : "black-dot"}`} />
-        <span className="board-player-name">{PLAYER_NAMES[participants[color]]}</span>
-        <span className="board-player-color">{colorLabel}</span>
-        {isCurrentTurn && (
-          <span className="turn-badge">{isRunning ? "משחק עכשיו" : "התור שלו — מושהה"}</span>
-        )}
-      </div>
+  const startTournament = () => {
+    const schedule = createSchedule(
+      tournamentSetup.participants,
+      tournamentSetup.gamesPerPairing,
     );
+    const games = schedule.map((match, index) => ({
+      ...match,
+      id: `game-${index + 1}`,
+      number: index + 1,
+      status: index < tournamentSetup.concurrency ? "active" : "queued",
+      fen: new Chess().fen(),
+      pgn: "",
+      history: [],
+      result: null,
+      thinking: false,
+    }));
+    const standings = Object.fromEntries(
+      tournamentSetup.participants.map((participant) => [
+        participant,
+        { player: participant, played: 0, wins: 0, draws: 0, losses: 0, points: 0 },
+      ]),
+    );
+
+    tournamentMovesInFlight.current.clear();
+    setTournament({
+      schedule,
+      games,
+      standings,
+      results: [],
+      running: true,
+      paused: false,
+    });
+    setSelectedTournamentGame(games[0]?.id ?? null);
+    setScreen("tournament");
   };
 
-  return (
-    <div className="app-container">
-      <header className="app-header">
-        <h1>♟️ זירת השחמט של ה-AI</h1>
-        <p className="subtitle">אדם מול AI או קרב בין Gemini, Grok, Claude ו-ChatGPT</p>
-      </header>
+  useEffect(() => {
+    if (screen !== "tournament" || !tournament?.running || tournament.paused) return;
 
-      <main className="app-main">
-        <section className="game-section">
-          <div className="board-stage">
-            {renderPlayerBanner(boardTopColor)}
-            <div className="board-wrapper" ref={dragContainerRef}>
-              <div className="board-container">{renderBoard()}</div>
-            </div>
-            {renderPlayerBanner(boardBottomColor)}
+    tournament.games
+      .filter((item) => item.status === "active")
+      .forEach((tournamentGame) => {
+        if (tournamentMovesInFlight.current.has(tournamentGame.id)) return;
+        tournamentMovesInFlight.current.add(tournamentGame.id);
+
+        const playMove = async () => {
+          const currentGame = new Chess();
+          if (tournamentGame.pgn) currentGame.loadPgn(tournamentGame.pgn);
+          const provider =
+            currentGame.turn() === "w" ? tournamentGame.white : tournamentGame.black;
+
+          setTournament((current) => ({
+            ...current,
+            games: current.games.map((item) =>
+              item.id === tournamentGame.id ? { ...item, thinking: true } : item
+            ),
+          }));
+
+          try {
+            if (tournamentSetup.moveDelay > 0) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, tournamentSetup.moveDelay),
+              );
+            }
+            const aiMove = await requestAIMove(
+              currentGame,
+              provider,
+              tournamentSetup.difficulty,
+              tournamentGame.id,
+            );
+            currentGame.move(aiMove);
+            const gameFinished =
+              currentGame.isGameOver() || currentGame.history().length >= 160;
+            let result = null;
+            if (gameFinished) {
+              result = currentGame.isCheckmate()
+                ? (currentGame.turn() === "w" ? "black" : "white")
+                : "draw";
+            }
+
+            setTournament((current) => {
+              const latestGame = current.games.find(
+                (item) => item.id === tournamentGame.id,
+              );
+              if (!latestGame || latestGame.status !== "active") return current;
+
+              let standings = current.standings;
+              let results = current.results;
+              let games = current.games.map((item) =>
+                item.id === tournamentGame.id
+                  ? {
+                      ...item,
+                      fen: currentGame.fen(),
+                      pgn: currentGame.pgn(),
+                      history: currentGame.history(),
+                      thinking: false,
+                      error: null,
+                      status: gameFinished ? "completed" : "active",
+                      result,
+                    }
+                  : item,
+              );
+
+              if (gameFinished) {
+                standings = Object.fromEntries(
+                  Object.entries(current.standings).map(([key, value]) => [
+                    key,
+                    { ...value },
+                  ]),
+                );
+                const whiteStanding = standings[tournamentGame.white];
+                const blackStanding = standings[tournamentGame.black];
+                whiteStanding.played += 1;
+                blackStanding.played += 1;
+                if (result === "draw") {
+                  whiteStanding.draws += 1;
+                  blackStanding.draws += 1;
+                  whiteStanding.points += 0.5;
+                  blackStanding.points += 0.5;
+                } else {
+                  const winner = result === "white" ? whiteStanding : blackStanding;
+                  const loser = result === "white" ? blackStanding : whiteStanding;
+                  winner.wins += 1;
+                  winner.points += 1;
+                  loser.losses += 1;
+                }
+                results = [
+                  ...current.results,
+                  {
+                    ...tournamentGame,
+                    result,
+                    moves: currentGame.history().length,
+                    pgn: currentGame.pgn(),
+                  },
+                ];
+
+                const activeCount = games.filter((item) => item.status === "active").length;
+                let slots = tournamentSetup.concurrency - activeCount;
+                games = games.map((item) => {
+                  if (slots > 0 && item.status === "queued") {
+                    slots -= 1;
+                    return { ...item, status: "active" };
+                  }
+                  return item;
+                });
+              }
+
+              const finished = games.every((item) => item.status === "completed");
+              if (finished) {
+                window.setTimeout(() => setScreen("tournament-results"), 0);
+              }
+              return {
+                ...current,
+                games,
+                standings,
+                results,
+                running: !finished,
+              };
+            });
+          } catch (error) {
+            console.error("Tournament move failed:", error);
+            const detail = error.response?.data?.detail;
+            setTournament((current) => ({
+              ...current,
+              paused: true,
+              games: current.games.map((item) =>
+                item.id === tournamentGame.id
+                  ? {
+                      ...item,
+                      thinking: false,
+                      error: detail ?? `${provider} לא הצליח לחשב מהלך`,
+                    }
+                  : item
+              ),
+            }));
+          } finally {
+            tournamentMovesInFlight.current.delete(tournamentGame.id);
+          }
+        };
+
+        playMove();
+      });
+  }, [
+    requestAIMove,
+    screen,
+    tournament,
+    tournamentSetup.concurrency,
+    tournamentSetup.difficulty,
+    tournamentSetup.moveDelay,
+  ]);
+
+  const setupReady =
+    (setup.whitePlayer !== "ai" || providerAvailable(setup.whiteAiProvider)) &&
+    (setup.blackPlayer !== "ai" || providerAvailable(setup.blackAiProvider));
+  const tournamentReady =
+    tournamentSetup.participants.length >= 2 &&
+    tournamentSetup.participants.every(providerAvailable);
+  const testableProviders = aiOptions.filter(
+    ({ key }) => key === "stockfish" || providerConfigured(key),
+  );
+  const boardOrientation = setup.blackPlayer === "human" ? "black" : "white";
+  const displayedRanks =
+    boardOrientation === "black" ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
+  const displayedFiles =
+    boardOrientation === "black" ? "hgfedcba".split("") : "abcdefgh".split("");
+  const whitePlayerDisplay = {
+    color: "white",
+    name: setup.whitePlayer === "human" ? "אתם" : setup.whiteAiProvider.toUpperCase(),
+    subtitle: "לבן",
+    piece: "♔",
+  };
+  const blackPlayerDisplay = {
+    color: "black",
+    name: setup.blackPlayer === "human" ? "אתם" : setup.blackAiProvider.toUpperCase(),
+    subtitle: "שחור",
+    piece: "♚",
+  };
+  const topPlayer =
+    boardOrientation === "black" ? whitePlayerDisplay : blackPlayerDisplay;
+  const bottomPlayer =
+    boardOrientation === "black" ? blackPlayerDisplay : whitePlayerDisplay;
+
+  if (screen === "home") {
+    return (
+      <main className="app-shell home-screen">
+        <div className="ambient ambient-one" />
+        <div className="ambient ambient-two" />
+        <section className="hero-card">
+          <div className="brand-mark" aria-hidden="true">♞</div>
+          <p className="eyebrow">AI CHESS ARENA</p>
+          <h1>שחמט חכם.<br />משחק ברמה אחרת.</h1>
+          <p className="hero-copy">
+            בחרו את היריב, התאימו את רמת האתגר והתחילו משחק מול מנוע AI.
+          </p>
+          <div className="hero-actions">
+            <button className="primary-button" onClick={() => setScreen("setup")}>
+              התחלת משחק
+              <span aria-hidden="true">←</span>
+            </button>
+            <button className="ghost-button" onClick={() => setScreen("tournament-setup")}>
+              יצירת טורניר
+            </button>
+          </div>
+          <div className="feature-row" aria-label="יתרונות">
+            <span>♟ יריבי AI מתקדמים</span>
+            <span>◈ רמות קושי משתנות</span>
+            <span>↻ משחקים ללא הגבלה</span>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
+  if (screen === "tournament-setup") {
+    const matchCount =
+      (tournamentSetup.participants.length *
+        (tournamentSetup.participants.length - 1) /
+        2) *
+      tournamentSetup.gamesPerPairing;
+
+    return (
+      <main className="app-shell setup-screen">
+        <header className="topbar">
+          <button className="brand-button" onClick={() => setScreen("home")}>
+            <span>♞</span> AI Chess
+          </button>
+          <button className="text-button" onClick={() => setScreen("home")}>חזרה לבית</button>
+        </header>
+
+        <section className="setup-card tournament-setup-card">
+          <div className="section-heading">
+            <p className="eyebrow">AI TOURNAMENT</p>
+            <h1>יצירת טורניר</h1>
+            <p>בחרו לפחות שני מנועי AI. כל משתתף ישחק נגד כל יתר המשתתפים.</p>
           </div>
 
-          <section className="controls-section">
-            <div className="status-box">
-              <h2>סטטוס:</h2>
-              <p className="status-text">{status}</p>
+          <div className="availability-check availability-gate">
+            <div>
+              <strong>שלב 1 — בדיקת מנועי AI</strong>
+              <span>רק מנועים שעברו את הבדיקה יהיו זמינים לבחירה.</span>
             </div>
-
-            <div className="provider-statuses" aria-label="מצב ספקי AI">
-              {providers.map((provider) => (
-                <span className={`provider-pill ${provider.enabled ? "ready" : "missing"}`} key={provider.id}>
-                  {provider.label}: {provider.enabled ? "מוכן" : "חסר מפתח"}
-                </span>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={checkProviders}
+              disabled={isCheckingProviders}
+            >
+              {isCheckingProviders ? "בודק ספקי AI..." : "בדיקת זמינות AI"}
+            </button>
+            <div className="availability-results">
+              {providersError && <small className="availability-error">{providersError}</small>}
+              {testableProviders.map(({ key, label }) => (
+                <small
+                  className={`availability-pill ${providerAvailability[key]?.status ?? "unknown"}`}
+                  key={key}
+                  title={providerAvailability[key]?.detail}
+                >
+                  {providerLabel(key, label)}
+                </small>
               ))}
             </div>
+          </div>
 
-            {providerError && (
-              <p className="connection-error">⚠️ {providerError}. ודא ששרת ה-backend פועל.</p>
-            )}
-
-            {loading && (
-              <div className="loading-indicator compact">
-                <div className="spinner" />
-                <p>ממתינים למהלך...</p>
-              </div>
-            )}
-
-            <div className="game-actions">
-              {!isRunning ? (
-                <button className="new-game-btn" onClick={beginGame} disabled={loading || gameOver}>
-                  ▶️ התחל / המשך
-                </button>
-              ) : (
-                <button className="new-game-btn secondary" onClick={pauseGame}>
-                  ⏸️ השהה
-                </button>
-              )}
-
-              <button className="new-game-btn secondary" onClick={resetGame} disabled={loading}>
-                🔄 משחק חדש
-              </button>
-            </div>
-
-            {gameOver && (
-              <div className="game-over-box">
-                <p>המשחק הסתיים!</p>
-              </div>
-            )}
-
-            <div className="match-summary">
-              <span>לבן: {PLAYER_NAMES[participants.w]}</span>
-              <span>נגד</span>
-              <span>שחור: {PLAYER_NAMES[participants.b]}</span>
-            </div>
-
-          </section>
-        </section>
-
-        <section className="history-player-setup">
-          <h3>בחירת שחקנים</h3>
           <div className="participant-grid">
-            {[["w", "לבן"], ["b", "שחור"]].map(([color, label]) => (
-              <div className="participant-card" key={color}>
-                <span className={`color-dot ${color === "w" ? "white-dot" : "black-dot"}`} />
-                <span className="participant-label">מי משחק ב{label}?</span>
-                <select
-                  className="difficulty-select"
-                  aria-label={`בחירת שחקן ${label}`}
-                  value={participants[color]}
-                  onChange={(event) => handleParticipantChange(color, event.target.value)}
-                  disabled={loading}
+            {aiOptions.map(({ key, label }) => {
+              const configured = providerConfigured(key);
+              const selected = tournamentSetup.participants.includes(key);
+              return (
+                <button
+                  type="button"
+                  key={key}
+                  className={`participant-card ${selected ? "selected" : ""}`}
+                  disabled={
+                    (!providerAvailable(key) && !selected)
+                  }
+                  onClick={() => toggleTournamentParticipant(key)}
                 >
-                  {PLAYER_OPTIONS.map((option) => {
-                    const provider = providers.find((item) => item.id === option.id);
-                    const enabled = option.id === "human" || Boolean(provider?.enabled);
-                    return (
-                      <option key={option.id} value={option.id} disabled={!enabled}>
-                        {option.label}{enabled ? "" : " — חסר מפתח"}
-                      </option>
-                    );
-                  })}
+                  <span className="participant-check">{selected ? "✓" : "+"}</span>
+                  <strong>{label}</strong>
+                  <small>
+                    {!configured
+                      ? "לא מוגדר"
+                      : providerAvailability[key]?.detail ?? "טרם נבדק"}
+                  </small>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="setup-grid tournament-options">
+            <label className="field-card">
+              <span className="field-label">רמת קושי</span>
+              <select
+                value={tournamentSetup.difficulty}
+                onChange={(event) =>
+                  setTournamentSetup((current) => ({
+                    ...current,
+                    difficulty: event.target.value,
+                  }))
+                }
+              >
+                <option value="easy">קלילה</option>
+                <option value="medium">מאוזנת</option>
+                <option value="hard">מאתגרת</option>
+                <option value="expert">מומחה</option>
+              </select>
+            </label>
+
+            <label className="field-card">
+              <span className="field-label">משחקים בכל מפגש</span>
+              <select
+                value={tournamentSetup.gamesPerPairing}
+                onChange={(event) =>
+                  setTournamentSetup((current) => ({
+                    ...current,
+                    gamesPerPairing: Number(event.target.value),
+                  }))
+                }
+              >
+                {[1, 2, 3, 4, 5, 6, 8, 10].map((amount) => (
+                  <option key={amount} value={amount}>{amount}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="field-card full-field">
+              <span className="field-label">משחקים במקביל</span>
+              <select
+                value={tournamentSetup.concurrency}
+                onChange={(event) =>
+                  setTournamentSetup((current) => ({
+                    ...current,
+                    concurrency: Number(event.target.value),
+                  }))
+                }
+              >
+                {[1, 2, 3, 4].map((amount) => (
+                  <option key={amount} value={amount}>{amount}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <label className="delay-control">
+            <span>
+              <strong>השהיה בין מהלכים</strong>
+              <small>{tournamentSetup.moveDelay / 1000} שניות</small>
+            </span>
+            <input
+              type="range"
+              min="0"
+              max="2000"
+              step="100"
+              value={tournamentSetup.moveDelay}
+              onChange={(event) =>
+                setTournamentSetup((current) => ({
+                  ...current,
+                  moveDelay: Number(event.target.value),
+                }))
+              }
+            />
+          </label>
+
+          <div className="tournament-summary">
+            <div><strong>{tournamentSetup.participants.length}</strong><span>משתתפים</span></div>
+            <div><strong>{matchCount}</strong><span>משחקים בסך הכול</span></div>
+            <div><strong>{tournamentSetup.concurrency}</strong><span>משחקים במקביל</span></div>
+          </div>
+
+          <button
+            className="primary-button wide-button"
+            onClick={startTournament}
+            disabled={!tournamentReady}
+          >
+            התחלת הטורניר <span aria-hidden="true">←</span>
+          </button>
+          {!tournamentReady && <p className="form-note">יש לבחור לפחות שני משתתפים.</p>}
+        </section>
+      </main>
+    );
+  }
+
+  if (screen === "setup") {
+    return (
+      <main className="app-shell setup-screen">
+        <header className="topbar">
+          <button className="brand-button" onClick={() => setScreen("home")}>
+            <span>♞</span> AI Chess
+          </button>
+          <button className="text-button" onClick={() => setScreen("home")}>חזרה לבית</button>
+        </header>
+
+        <section className="setup-card">
+          <div className="section-heading">
+            <p className="eyebrow">GAME SETUP</p>
+            <h1>הגדרת משחק חדש</h1>
+            <p>בחרו את השחקנים ואת אופי המשחק לפני שמתחילים.</p>
+          </div>
+
+          {(setup.whitePlayer === "ai" || setup.blackPlayer === "ai") && (
+            <div className="availability-check availability-gate">
+              <div>
+                <strong>שלב 1 — בדיקת מנועי AI</strong>
+                <span>הספקים החיצוניים ייפתחו לבחירה רק לאחר בדיקה מוצלחת.</span>
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={checkProviders}
+                disabled={isCheckingProviders}
+              >
+                {isCheckingProviders ? "בודק ספקי AI..." : "בדיקת זמינות AI"}
+              </button>
+              <div className="availability-results">
+                {providersError && <small className="availability-error">{providersError}</small>}
+                {testableProviders.map(({ key, label }) => (
+                  <small
+                    className={`availability-pill ${providerAvailability[key]?.status ?? "unknown"}`}
+                    key={key}
+                    title={providerAvailability[key]?.detail}
+                  >
+                    {providerLabel(key, label)}
+                  </small>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="setup-grid">
+            <label className="field-card">
+              <span className="field-label">שחקן לבן</span>
+              <select value={setup.whitePlayer} onChange={(event) => updateSetup("whitePlayer", event.target.value)}>
+                <option value="human">שחקן אנושי</option>
+                <option value="ai">שחקן AI</option>
+              </select>
+            </label>
+
+            <label className="field-card">
+              <span className="field-label">שחקן שחור</span>
+              <select value={setup.blackPlayer} onChange={(event) => updateSetup("blackPlayer", event.target.value)}>
+                <option value="ai">שחקן AI</option>
+                <option value="human">שחקן אנושי</option>
+              </select>
+            </label>
+
+            {setup.whitePlayer === "ai" && (
+              <label className="field-card">
+                <span className="field-label">ספק AI</span>
+                <span className="field-hint">עבור השחקן הלבן</span>
+                <select
+                  value={setup.whiteAiProvider}
+                  onChange={(event) => updateSetup("whiteAiProvider", event.target.value)}
+                >
+                  <option value="stockfish">Stockfish 18 — חינם</option>
+                  <option value="chatgpt" disabled={!providerAvailable("chatgpt")}>{providerLabel("chatgpt", "ChatGPT")}</option>
+                  <option value="gemini" disabled={!providerAvailable("gemini")}>{providerLabel("gemini", "Gemini")}</option>
+                  <option value="claude" disabled={!providerAvailable("claude")}>{providerLabel("claude", "Claude")}</option>
+                  <option value="grok" disabled={!providerAvailable("grok")}>{providerLabel("grok", "Grok")}</option>
+                  <option value="openrouter" disabled={!providerAvailable("openrouter")}>{providerLabel("openrouter", "OpenRouter — חינם")}</option>
+                  <option value="deepseek" disabled={!providerAvailable("deepseek")}>{providerLabel("deepseek", "DeepSeek — חינם דרך OpenRouter")}</option>
+                  <option value="qwen" disabled={!providerAvailable("qwen")}>{providerLabel("qwen", "Qwen — חינם דרך OpenRouter")}</option>
                 </select>
-                {participants[color] !== "human" && (
-                  <span className="player-level-control">
-                    <span className="difficulty-label">רמת {PLAYER_NAMES[participants[color]]}</span>
-                    <select
-                      className="difficulty-select"
-                      aria-label={`רמת ${PLAYER_NAMES[participants[color]]} בצבע ${label}`}
-                      value={difficulties[color]}
-                      onChange={(event) => handleDifficultyChange(color, event.target.value)}
-                      disabled={loading}
-                    >
-                      <option value="easy">קל</option>
-                      <option value="medium">בינוני</option>
-                      <option value="hard">קשה</option>
-                    </select>
-                  </span>
-                )}
+              </label>
+            )}
+
+            {setup.blackPlayer === "ai" && (
+              <label className="field-card">
+                <span className="field-label">ספק AI</span>
+                <span className="field-hint">עבור השחקן השחור</span>
+                <select
+                  value={setup.blackAiProvider}
+                  onChange={(event) => updateSetup("blackAiProvider", event.target.value)}
+                >
+                  <option value="stockfish">Stockfish 18 — חינם</option>
+                  <option value="chatgpt" disabled={!providerAvailable("chatgpt")}>{providerLabel("chatgpt", "ChatGPT")}</option>
+                  <option value="gemini" disabled={!providerAvailable("gemini")}>{providerLabel("gemini", "Gemini")}</option>
+                  <option value="claude" disabled={!providerAvailable("claude")}>{providerLabel("claude", "Claude")}</option>
+                  <option value="grok" disabled={!providerAvailable("grok")}>{providerLabel("grok", "Grok")}</option>
+                  <option value="openrouter" disabled={!providerAvailable("openrouter")}>{providerLabel("openrouter", "OpenRouter — חינם")}</option>
+                  <option value="deepseek" disabled={!providerAvailable("deepseek")}>{providerLabel("deepseek", "DeepSeek — חינם דרך OpenRouter")}</option>
+                  <option value="qwen" disabled={!providerAvailable("qwen")}>{providerLabel("qwen", "Qwen — חינם דרך OpenRouter")}</option>
+                </select>
+              </label>
+            )}
+
+            <label className="field-card full-field">
+              <span className="field-label">רמת קושי</span>
+              <select value={setup.difficulty} onChange={(event) => updateSetup("difficulty", event.target.value)}>
+                <option value="easy">קלילה</option>
+                <option value="medium">מאוזנת</option>
+                <option value="hard">מאתגרת</option>
+                <option value="expert">מומחה</option>
+              </select>
+            </label>
+          </div>
+
+          <label className="delay-control">
+            <span>
+              <strong>זמן המתנה בין מהלכים</strong>
+              <small>{setup.moveDelay / 1000} שניות</small>
+            </span>
+            <input
+              type="range"
+              min="0"
+              max="3000"
+              step="250"
+              value={setup.moveDelay}
+              onChange={(event) => updateSetup("moveDelay", Number(event.target.value))}
+            />
+          </label>
+
+          <div className="setup-summary">
+            <span>לבן: {setup.whitePlayer === "human" ? "אדם" : setup.whiteAiProvider}</span>
+            <span>שחור: {setup.blackPlayer === "human" ? "אדם" : setup.blackAiProvider}</span>
+            <span>רמה: {setup.difficulty}</span>
+          </div>
+
+          <button className="primary-button wide-button" onClick={startGame} disabled={!setupReady}>
+            התחלת המשחק <span aria-hidden="true">←</span>
+          </button>
+        </section>
+      </main>
+    );
+  }
+
+  if (screen === "tournament-results" && tournament) {
+    const sortedStandings = Object.values(tournament.standings).sort(
+      (first, second) =>
+        second.points - first.points ||
+        second.wins - first.wins ||
+        first.losses - second.losses,
+    );
+
+    return (
+      <main className="app-shell results-screen">
+        <header className="topbar">
+          <button className="brand-button" onClick={() => setScreen("home")}>
+            <span>♞</span> AI Chess
+          </button>
+          <button className="text-button" onClick={() => setScreen("home")}>חזרה לבית</button>
+        </header>
+
+        <section className="results-card">
+          <div className="trophy">♛</div>
+          <div className="section-heading">
+            <p className="eyebrow">TOURNAMENT COMPLETE</p>
+            <h1>הטורניר הסתיים</h1>
+            <p>
+              המנצח: <strong>{sortedStandings[0]?.player.toUpperCase()}</strong>
+              {" "}עם {sortedStandings[0]?.points} נקודות
+            </p>
+          </div>
+
+          <div className="standings-table">
+            <div className="standings-row standings-header">
+              <span>מקום</span><span>משתתף</span><span>מש׳</span>
+              <span>ניצ׳</span><span>תיקו</span><span>הפס׳</span><span>נק׳</span>
+            </div>
+            {sortedStandings.map((row, index) => (
+              <div className={`standings-row ${index === 0 ? "winner-row" : ""}`} key={row.player}>
+                <span>{index === 0 ? "🏆" : index + 1}</span>
+                <strong>{row.player.toUpperCase()}</strong>
+                <span>{row.played}</span>
+                <span>{row.wins}</span>
+                <span>{row.draws}</span>
+                <span>{row.losses}</span>
+                <strong>{row.points}</strong>
               </div>
             ))}
           </div>
 
-          <div className="settings-row">
-            <label className="difficulty-control">
-              <span className="difficulty-label">זמן בין מהלכים</span>
-              <select
-                className="difficulty-select"
-                value={moveDelay}
-                onChange={(event) => setMoveDelay(Number(event.target.value))}
-                disabled={loading}
-              >
-                <option value={350}>מהיר</option>
-                <option value={900}>רגיל</option>
-                <option value={1800}>איטי</option>
-              </select>
-            </label>
+          <div className="match-results">
+            <h2>תוצאות המשחקים</h2>
+            {tournament.results.map((result, index) => (
+              <div className="match-result" key={`${result.white}-${result.black}-${index}`}>
+                <span>{index + 1}</span>
+                <strong>{result.white.toUpperCase()}</strong>
+                <b>
+                  {result.result === "draw"
+                    ? "½–½"
+                    : result.result === "white" ? "1–0" : "0–1"}
+                </b>
+                <strong>{result.black.toUpperCase()}</strong>
+                <small>{result.moves} מהלכים</small>
+              </div>
+            ))}
           </div>
-        </section>
 
-        <section className="history-section">
-          <div className="history-box">
-            <h3>היסטוריית המהלכים</h3>
-            <div className="history-content">
-              {history.length === 0 ? (
-                <p className="empty-history">אין מהלכים עדיין</p>
-              ) : (
-                <table className="moves-table">
-                  <thead>
-                    <tr>
-                      <th>#</th>
-                      <th>לבן</th>
-                      <th>שחור</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {Array.from({ length: Math.ceil(history.length / 2) }, (_, rowIdx) => (
-                      <tr key={rowIdx}>
-                        <td>{rowIdx + 1}</td>
-                        <td>{history[rowIdx * 2]}</td>
-                        <td>{history[rowIdx * 2 + 1] || "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
+          <div className="results-actions">
+            <button className="primary-button" onClick={() => setScreen("tournament-setup")}>
+              טורניר חדש
+            </button>
+            <button className="ghost-button" onClick={() => setScreen("home")}>חזרה לבית</button>
           </div>
         </section>
       </main>
+    );
+  }
 
-      {draggingPiece && (
-        <div
-          className="dragging-piece"
-          style={{ left: `${dragPos.x}px`, top: `${dragPos.y}px` }}
-        >
-          {draggingPiece}
+  if (screen === "tournament" && tournament) {
+    const selectedGame =
+      tournament.games.find((item) => item.id === selectedTournamentGame) ??
+      tournament.games[0];
+    const selectedChess = new Chess(selectedGame.fen);
+    const sortedStandings = Object.values(tournament.standings).sort(
+      (first, second) => second.points - first.points || second.wins - first.wins,
+    );
+    const completedGames = tournament.games.filter(
+      (item) => item.status === "completed",
+    ).length;
+    const progress = (completedGames / tournament.games.length) * 100;
+
+    return (
+      <main className="app-shell game-screen">
+        <header className="topbar game-topbar">
+          <button className="brand-button" onClick={() => setScreen("home")}>
+            <span>♞</span> AI Tournament
+          </button>
+          <div className="game-meta">
+            <span className="live-dot" />
+            {completedGames} מתוך {tournament.games.length} משחקים הושלמו
+          </div>
+          <button
+            className="text-button"
+            onClick={() =>
+              setTournament((current) => ({ ...current, paused: !current.paused }))
+            }
+          >
+            {tournament.paused ? "המשך טורניר" : "השהיית טורניר"}
+          </button>
+        </header>
+        <div className="tournament-progress"><span style={{ width: `${progress}%` }} /></div>
+
+        <section className="game-layout tournament-layout">
+          <div className="board-column">
+            <div className="player-strip">
+              <span className="player-avatar dark-piece">♚</span>
+              <div><strong>{selectedGame.black.toUpperCase()}</strong><small>שחור</small></div>
+              {selectedGame.thinking && selectedChess.turn() === "b" && <span className="thinking-badge">חושב...</span>}
+            </div>
+
+            <div className={`board-frame ${tournament.paused ? "board-paused" : ""}`}>
+              <div className="coordinate-board">
+                <div className="rank-labels" aria-hidden="true">
+                  {[8, 7, 6, 5, 4, 3, 2, 1].map((rank) => <span key={rank}>{rank}</span>)}
+                </div>
+                <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
+                  <Chessboard
+                    options={{
+                      position: selectedGame.fen,
+                      boardOrientation: "white",
+                      showNotation: false,
+                      allowDragging: false,
+                      boardStyle: { borderRadius: "8px" },
+                      darkSquareStyle: { backgroundColor: "#3f6654" },
+                      lightSquareStyle: { backgroundColor: "#e9dfc7" },
+                    }}
+                  />
+                </div>
+                <div className="coordinate-corner" aria-hidden="true" />
+                <div className="file-labels" aria-hidden="true">
+                  {"abcdefgh".split("").map((file) => <span key={file}>{file}</span>)}
+                </div>
+              </div>
+              {tournament.paused && (
+                <div className="pause-overlay"><span>Ⅱ</span><strong>הטורניר מושהה</strong></div>
+              )}
+            </div>
+
+            <div className="player-strip">
+              <span className="player-avatar light-piece">♔</span>
+              <div><strong>{selectedGame.white.toUpperCase()}</strong><small>לבן</small></div>
+              {selectedGame.thinking && selectedChess.turn() === "w" && <span className="thinking-badge">חושב...</span>}
+            </div>
+          </div>
+
+          <aside className="game-panel">
+            <div className="status-card">
+              <p className="panel-label">משחק נבחר · #{selectedGame.number}</p>
+              <h2>{selectedGame.white.toUpperCase()} נגד {selectedGame.black.toUpperCase()}</h2>
+              <p className={selectedGame.thinking ? "loading-text" : ""}>
+                {selectedGame.error && `שגיאה: ${selectedGame.error}`}
+                {!selectedGame.error && (
+                  <>
+                {selectedGame.status === "queued" && "ממתין להתחלה"}
+                {selectedGame.status === "active" && (
+                  selectedGame.thinking
+                    ? `${selectedChess.turn() === "w" ? selectedGame.white : selectedGame.black} חושב...`
+                    : "המשחק פעיל"
+                )}
+                {selectedGame.status === "completed" && (
+                  selectedGame.result === "draw"
+                    ? "המשחק הסתיים בתיקו"
+                    : `ניצחון ל${selectedGame.result === "white" ? "לבן" : "שחור"}`
+                )}
+                  </>
+                )}
+              </p>
+            </div>
+
+            <div className="history-card tournament-games-card">
+              <div className="panel-heading">
+                <p className="panel-label">בחירת משחק לצפייה</p>
+                <span>{tournament.games.filter((item) => item.status === "active").length} פעילים</span>
+              </div>
+              <div className="tournament-game-list">
+                {tournament.games.map((item) => (
+                  <button
+                    type="button"
+                    key={item.id}
+                    className={item.id === selectedGame.id ? "selected" : ""}
+                    onClick={() => setSelectedTournamentGame(item.id)}
+                  >
+                    <span className={`game-state-dot ${item.status}`} />
+                    <strong>#{item.number}</strong>
+                    <span>{item.white.toUpperCase()} – {item.black.toUpperCase()}</span>
+                    <small>
+                      {item.status === "queued" && "ממתין"}
+                      {item.status === "active" && (item.thinking ? "חושב" : "פעיל")}
+                      {item.status === "completed" && (
+                        item.result === "draw" ? "½–½" : item.result === "white" ? "1–0" : "0–1"
+                      )}
+                    </small>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="history-card tournament-standing-card">
+              <div className="panel-heading">
+                <p className="panel-label">טבלת ביניים</p>
+                <span>{tournament.results.length} הושלמו</span>
+              </div>
+              <div className="mini-standings">
+                {sortedStandings.map((row, index) => (
+                  <div key={row.player}>
+                    <span>{index + 1}</span>
+                    <strong>{row.player.toUpperCase()}</strong>
+                    <span>{row.points} נק׳</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="game-controls">
+              <button
+                className="secondary-button"
+                onClick={() =>
+                  setTournament((current) => ({ ...current, paused: !current.paused }))
+                }
+              >
+                {tournament.paused ? "▶ המשך" : "Ⅱ השהיה"}
+              </button>
+              <button className="danger-button" onClick={() => setScreen("tournament-setup")}>
+                יציאה מהטורניר
+              </button>
+            </div>
+          </aside>
+        </section>
+      </main>
+    );
+  }
+
+  return (
+    <main className="app-shell game-screen">
+      <header className="topbar game-topbar">
+        <button className="brand-button" onClick={() => setScreen("home")}>
+          <span>♞</span> AI Chess
+        </button>
+        <div className="game-meta">
+          <span className="live-dot" />
+          {setup.whitePlayer === "human" ? "אתם" : setup.whiteAiProvider} נגד {setup.blackPlayer === "ai" ? setup.blackAiProvider : "שחקן"}
         </div>
-      )}
+        <button className="text-button" onClick={() => setScreen("setup")}>שינוי שחקנים</button>
+      </header>
 
-      <footer className="app-footer">
-        <p>Powered by Gemini • Grok • Claude • ChatGPT</p>
-      </footer>
-    </div>
+      <section className="game-layout">
+        <div className="board-column">
+          <div className="player-strip">
+            <span className={`player-avatar ${topPlayer.color === "black" ? "dark-piece" : "light-piece"}`}>
+              {topPlayer.piece}
+            </span>
+            <div><strong>{topPlayer.name}</strong><small>{topPlayer.subtitle}</small></div>
+            {isLoading && game.turn() === (topPlayer.color === "white" ? "w" : "b") && (
+              <span className="thinking-badge">חושב...</span>
+            )}
+          </div>
+
+          <div className={`board-frame ${isPaused ? "board-paused" : ""}`}>
+            <div className="coordinate-board">
+              <div className="rank-labels" aria-hidden="true">
+                {displayedRanks.map((rank) => <span key={rank}>{rank}</span>)}
+              </div>
+              <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
+                <Chessboard
+                  options={{
+                    position: game.fen(),
+                    boardOrientation,
+                    showNotation: false,
+                    allowDragging: !isPaused && !isLoading,
+                    onPieceDrop: ({ sourceSquare, targetSquare }) =>
+                      onDrop(sourceSquare, targetSquare),
+                    boardStyle: { borderRadius: "8px" },
+                    darkSquareStyle: { backgroundColor: "#3f6654" },
+                    lightSquareStyle: { backgroundColor: "#e9dfc7" },
+                  }}
+                />
+              </div>
+              <div className="coordinate-corner" aria-hidden="true" />
+              <div className="file-labels" aria-hidden="true">
+                {displayedFiles.map((file) => <span key={file}>{file}</span>)}
+              </div>
+            </div>
+            {isPaused && <div className="pause-overlay"><span>Ⅱ</span><strong>המשחק מושהה</strong></div>}
+          </div>
+
+          <div className="player-strip">
+            <span className={`player-avatar ${bottomPlayer.color === "black" ? "dark-piece" : "light-piece"}`}>
+              {bottomPlayer.piece}
+            </span>
+            <div><strong>{bottomPlayer.name}</strong><small>{bottomPlayer.subtitle}</small></div>
+            {isLoading && game.turn() === (bottomPlayer.color === "white" ? "w" : "b") && (
+              <span className="thinking-badge">חושב...</span>
+            )}
+          </div>
+        </div>
+
+        <aside className="game-panel">
+          <div className="status-card">
+            <p className="panel-label">מצב המשחק</p>
+            <h2 className={isLoading ? "loading-text" : ""}>{isPaused ? "המשחק מושהה" : status}</h2>
+          </div>
+
+          <div className="history-card">
+            <div className="panel-heading">
+              <p className="panel-label">היסטוריית מהלכים</p>
+              <span>{Math.ceil(gameHistory.length / 2)} מהלכים</span>
+            </div>
+            <div className="moves-list">
+              {gameHistory.length === 0 ? (
+                <p className="empty-state">המהלכים יופיעו כאן עם תחילת המשחק.</p>
+              ) : (
+                <>
+                  <div className="move-row move-header" aria-hidden="true">
+                    <b>#</b><span>לבן</span><span>שחור</span>
+                  </div>
+                  {Array.from(
+                    { length: Math.ceil(gameHistory.length / 2) },
+                    (_, index) => (
+                      <div className="move-row" key={index}>
+                        <b>{index + 1}.</b>
+                        <span>{gameHistory[index * 2]}</span>
+                        <span>{gameHistory[index * 2 + 1] ?? "…"}</span>
+                      </div>
+                    ),
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="game-controls">
+            <button className="secondary-button" onClick={() => setIsPaused((value) => !value)}>
+              {isPaused ? "▶ המשך" : "Ⅱ השהיה"}
+            </button>
+            <button className="danger-button" onClick={resetGame}>↻ התחלה מחדש</button>
+          </div>
+          <button className="text-button centered-button" onClick={() => setScreen("setup")}>חזרה להגדרות</button>
+        </aside>
+      </section>
+    </main>
   );
 }
 

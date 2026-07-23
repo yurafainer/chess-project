@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.git
+.agents
+__pycache__
+*.pyc
+*.log
+UI/frontend/node_modules
+UI/frontend/dist
