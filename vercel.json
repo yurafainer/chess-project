@@ -1,4 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "python build_vercel.py"
+  "buildCommand": "npm install --prefix UI/frontend && npm run build --prefix UI/frontend",
+  "outputDirectory": "UI/frontend/dist"
 }

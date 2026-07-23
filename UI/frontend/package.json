@@ -12,10 +12,10 @@
   "dependencies": {
     "axios": "^1.17.0",
     "chess.js": "^1.4.0",
-    "chessboardjs": "^0.0.1",
     "react": "^19.2.6",
     "react-chessboard": "^5.10.0",
-    "react-dom": "^19.2.6"
+    "react-dom": "^19.2.6",
+    "stockfish": "^18.0.8"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
