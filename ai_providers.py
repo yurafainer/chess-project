@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import httpx
 from google import genai
-from google.genai import types
+from google.genai import types, errors
 
 
 class ProviderError(RuntimeError):
@@ -85,18 +85,21 @@ def _gemini(prompt: str) -> str:
     api_key = _required_env("GEMINI_API_KEY", "Gemini")
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=45_000),
+        http_options=types.HttpOptions(timeout=12_000),
     )
-    response = client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.1,
-            max_output_tokens=300,
-        ),
-    )
-    return response.text or ""
+    try:
+        response = client.models.generate_content(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.1,
+                max_output_tokens=300,
+            ),
+        )
+        return response.text or ""
+    finally:
+        client.close()
 
 
 def _openai(prompt: str) -> str:
@@ -108,9 +111,9 @@ def _openai(prompt: str) -> str:
             "model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
             "instructions": SYSTEM_PROMPT,
             "input": prompt,
-            "max_output_tokens": 30,
+            "max_output_tokens": 512,
         },
-        timeout=20,
+        timeout=12,
     )
     response.raise_for_status()
     data = response.json()
@@ -139,7 +142,7 @@ def _claude(prompt: str) -> str:
             "max_tokens": 30,
             "temperature": 0.1,
         },
-        timeout=45,
+        timeout=12,
     )
     response.raise_for_status()
     for block in response.json().get("content", []):
@@ -162,7 +165,7 @@ def _grok(prompt: str) -> str:
             "temperature": 0.1,
             "max_tokens": 30,
         },
-        timeout=45,
+        timeout=12,
     )
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
@@ -172,7 +175,7 @@ def _find_free_openrouter_model(api_key: str, family: str) -> str:
     response = httpx.get(
         "https://openrouter.ai/api/v1/models",
         headers={"Authorization": f"Bearer {api_key}"},
-        timeout=10,
+        timeout=5,
     )
     response.raise_for_status()
     prefix = f"{family.lower()}/"
@@ -216,7 +219,7 @@ def _openrouter_request(prompt: str, model: str) -> str:
             "temperature": 0.1,
             "max_tokens": 200,
         },
-        timeout=20,
+        timeout=12,
     )
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
@@ -265,11 +268,13 @@ def request_move(provider: str, prompt: str) -> str:
             raise ProviderError(f"{provider} returned an empty response.")
         return response_text.strip().replace("`", "")
     except httpx.HTTPStatusError as error:
-        detail = error.response.text[:500]
-        raise ProviderError(
-            f"{provider} API returned HTTP {error.response.status_code}: {detail}"
-        ) from error
+        status = error.response.status_code
+        message = {401: "API key rejected; check the server configuration", 403: "access denied",
+                   400: "model or request configuration rejected", 429: "rate limit or quota exceeded"}.get(status, "provider request failed")
+        raise ProviderError(f"{provider} HTTP {status}: {message}") from error
+    except errors.APIError as error:
+        raise ProviderError(f"{provider} API returned an error (code {error.code}).") from error
     except httpx.HTTPError as error:
-        raise ProviderError(f"{provider} connection failed: {error}") from error
+        raise ProviderError(f"{provider} connection failed.") from error
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise ProviderError(f"{provider} returned an unexpected response format.") from error

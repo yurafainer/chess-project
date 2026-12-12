@@ -336,3 +336,85 @@ input[type="range"] { accent-color: var(--accent); width: 100%; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
+
+
+/* Compact arena: the board and primary controls stay in the viewport.
+   Secondary panels scroll independently or open as drawers on smaller screens. */
+.game-screen {
+  height: 100dvh; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  --arena-board: min(620px, calc(100dvh - 150px), calc(100vw - 350px));
+}
+.game-screen .game-topbar {
+  min-height: 48px; flex: 0 0 48px; padding: 0 12px; gap: 10px; flex-wrap: nowrap; z-index: 30;
+}
+.game-topbar .brand-button { white-space: nowrap; padding: 0; font-size: .95rem; }
+.game-topbar .game-meta { flex: 1; min-width: 0; width: auto; order: initial; justify-content: center; font-size: .76rem; overflow: hidden; white-space: nowrap; }
+.game-topbar .live-dot { flex: 0 0 6px; }
+.game-screen .game-layout {
+  width: 100%; max-width: 1120px; flex: 1; min-height: 0; margin: 0 auto;
+  padding: 6px 12px; grid-template-columns: minmax(0, auto) minmax(245px, 1fr);
+  gap: 12px; align-items: start; justify-content: center;
+}
+.game-screen .board-column { width: fit-content; max-width: 100%; margin: 0 auto; min-width: 0; }
+.game-screen .player-strip { min-height: 39px; padding: 2px 4px; justify-content: flex-start; gap: 7px; }
+.game-screen .player-strip div { flex-direction: row; gap: 8px; }
+.game-screen .player-strip strong { font-size: .95rem; }
+.game-screen .player-strip > strong { margin-inline-start: auto; background: #0a1210; padding: 3px 9px; border-radius: 5px; font-variant-numeric: tabular-nums; font-size: 1.05rem; }
+.game-screen .player-avatar { width: 30px; height: 30px; font-size: 1.2rem; flex: 0 0 30px; }
+.game-screen .thinking-badge { position: static; margin-inline-start: auto; font-size: .7rem; }
+.game-screen .board-frame { border: 3px solid #1d2d27; border-radius: 7px; max-width: 100%; box-shadow: none; }
+.game-screen .coordinate-board { grid-template-columns: 15px minmax(0,1fr); grid-template-rows: minmax(0,1fr) 15px; }
+.game-screen .board-canvas { width: max(64px, var(--arena-board)); max-width: 100%; aspect-ratio: 1; }
+.game-screen .rank-labels, .game-screen .file-labels { font-size: 9px; }
+.game-screen .game-panel { gap: 7px; min-height: 0; max-height: 100%; overflow: auto; scrollbar-width: thin; }
+.game-screen .status-card, .game-screen .history-card { border-radius: 9px; padding: 8px 10px; min-height: 0; flex: 0 0 auto; }
+.game-screen .status-card h2 { font-size: .95rem; margin: 2px 0; overflow-wrap: anywhere; }
+.game-screen .status-card p { margin: 2px 0; font-size: .76rem; overflow-wrap: anywhere; }
+.game-screen .status-card > p:not(.panel-label) { max-height: 48px; overflow: auto; }
+.game-screen .game-controls { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px; align-items: center; }
+.game-screen .game-controls button, .game-screen .status-card > button { min-height: 33px; padding: 4px 5px; border-radius: 6px; font-size: .77rem; }
+.game-screen .replay-controls { grid-template-columns: repeat(4,minmax(0,1fr)); text-align: center; font-size: .8rem; }
+.game-screen .moves-list, .game-screen .tournament-game-list, .game-screen .mini-standings { max-height: min(34dvh, 260px); margin-top: 5px; overflow: auto; gap: 3px; }
+.game-screen .move-row > *, .game-screen .mini-standings div { padding: 3px 6px; }
+.game-screen .tournament-game-list button { min-height: 30px; padding: 4px; }
+.game-screen .replay-history { max-height: 90px; overflow: auto; white-space: normal; }
+.game-screen .arena-drawer { display: none; }
+.game-screen .panel-history .main-history, .game-screen .panel-matches .tournament-games-card, .game-screen .panel-standings .tournament-standing-card, .game-screen .panel-replay .tournament-replay { display: block; }
+.game-screen .panel-close { float: left; min-width: 30px; min-height: 28px; border: 0; background: transparent; color: var(--muted); font-size: 1.2rem; }
+.game-screen .hint-result { color: var(--accent); }
+.game-state-dot.blocked { background: #e78978; }
+.menu-anchor { position: relative; flex: 0 0 auto; }
+.menu-toggle { border: 1px solid var(--border); color: #eef4ee; background: var(--surface-soft); border-radius: 7px; padding: 5px 10px; min-height: 34px; white-space: nowrap; }
+.menu-backdrop { position: fixed; inset: 0; z-index: 39; border: 0; background: rgba(0,0,0,.38); }
+.arena-menu { position: absolute; inset-inline-end: 0; top: calc(100% + 7px); z-index: 40; width: min(270px, 86vw); max-height: calc(100dvh - 58px); overflow: auto; padding: 6px; background: #172521; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #0009; }
+.arena-menu button { display: block; text-align: start; width: 100%; padding: 9px 11px; border: 0; border-radius: 6px; color: #eef4ee; background: transparent; font-size: .9rem; }
+.arena-menu button:hover { background: #293c33; }
+.arena-menu button:disabled { opacity: .4; cursor: not-allowed; }
+.promotion-menu { display: flex; gap: 6px; align-items: center; padding: 6px 8px; font-size: .8rem; }
+.promotion-menu select { width: auto; flex: 1; padding: 5px; }
+@media (min-width: 700px) {
+  .game-screen .game-panel { min-width: 245px; }
+}
+@media (max-width: 699px) and (orientation: portrait) {
+  .game-screen { --arena-board: min(calc(100vw - 34px), calc(100dvh - 254px), 560px); }
+  .game-screen .game-layout { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; padding: 3px 7px; gap: 5px; }
+  .game-screen .game-panel { flex: 1; min-height: 0; overflow: visible; gap: 4px; }
+  .game-screen .status-card { padding: 5px 7px; }
+  .game-screen .status-card .panel-label { display: none; }
+  .game-screen .game-controls { gap: 4px; }
+  .game-screen .game-controls button { min-height: 30px; padding: 3px; }
+  .game-screen .arena-drawer { position: absolute; z-index: 20; inset-inline: 8px; bottom: 8px; max-height: 60dvh; overflow: auto; background: #172521; border: 1px solid #43584c; box-shadow: 0 0 0 100vmax #0007; padding: 10px; border-radius: 10px; }
+  .game-screen .moves-list, .game-screen .tournament-game-list, .game-screen .mini-standings { max-height: 48dvh; }
+  .game-screen .player-strip { min-height: 34px; }
+  .game-screen .game-topbar .game-meta { font-size: .68rem; }
+  .menu-toggle span { display: none; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .game-screen { --arena-board: min(calc(100dvh - 118px), calc(100vw - 300px)); }
+  .game-screen .game-layout { display: grid; grid-template-columns: minmax(0,auto) minmax(180px,1fr); gap: 8px; padding: 2px 8px; }
+  .game-screen .game-topbar { min-height: 36px; flex-basis: 36px; }
+  .game-screen .menu-toggle { min-height: 28px; padding: 2px 8px; }
+  .game-screen .player-strip { min-height: 29px; padding: 1px 3px; }
+  .game-screen .player-avatar { width: 23px; height: 23px; flex-basis: 23px; }
+  .game-screen .game-controls button { min-height: 28px; }
+}
