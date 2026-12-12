@@ -83,7 +83,8 @@ function App() {
   const [status, setStatus] = useState("המשחק מוכן. תור הלבן.");
   const [isLoading, setIsLoading] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
-  const [boardWidth, setBoardWidth] = useState(560);
+  const [panel, setPanel] = useState(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [providers, setProviders] = useState([]);
   const [providersError, setProvidersError] = useState("");
   const [providerAvailability, setProviderAvailability] = useState({
@@ -126,6 +127,8 @@ function App() {
   const setScreen = useCallback(next => {
     freezeClock();
     invalidateMain();
+    setMenuOpen(false);
+    setPanel(null);
     setScreenState(next);
   }, [invalidateMain, freezeClock]);
   useEffect(() => {
@@ -140,13 +143,11 @@ function App() {
   }, [screen, tournament, setScreen]);
 
   useEffect(() => {
-    const updateBoardWidth = () => {
-      setBoardWidth(Math.min(560, Math.max(280, window.innerWidth - 40)));
+    const dismiss = (event) => {
+      if (event.key === "Escape") { setMenuOpen(false); setPanel(null); }
     };
-
-    updateBoardWidth();
-    window.addEventListener("resize", updateBoardWidth);
-    return () => window.removeEventListener("resize", updateBoardWidth);
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
   }, []);
 
   useEffect(() => {
@@ -218,7 +219,7 @@ function App() {
           const response = await axios.post(
             `${API_URL}/api/providers/check`,
             { provider: item.key },
-            { timeout: 55_000 },
+            { timeout: 22_000 },
           );
           setProviderAvailability((current) => ({
             ...current,
@@ -289,7 +290,7 @@ function App() {
       provider,
       difficulty,
     }, {
-      timeout: 150_000,
+      timeout: 55_000,
     });
     if (response.data.game_over || !response.data.move_uci) throw new Error("AI did not return a move.");
     const uci = response.data.move_uci;
@@ -720,6 +721,7 @@ function App() {
   const testableProviders = aiOptions.filter(
     ({ key }) => key === "stockfish" || providerConfigured(key),
   );
+  const openPanel = name => { setMenuOpen(false); setPanel(current => current === name ? null : name); };
   const baseOrientation = setup.blackPlayer === "human" && setup.whitePlayer === "ai" ? "black" : "white";
   const boardOrientation = flipped ? (baseOrientation === "white" ? "black" : "white") : baseOrientation;
   const displayedRanks =
@@ -743,6 +745,10 @@ function App() {
   const bottomPlayer =
     boardOrientation === "black" ? blackPlayerDisplay : whitePlayerDisplay;
 
+  const menuButton = (label, action, disabled = false) => <button type="button" disabled={disabled} onClick={() => {setMenuOpen(false); action();}}>{label}</button>;
+  const dismissMenu = () => setMenuOpen(false);
+  const menuToggle = <button type="button" className="menu-toggle" aria-expanded={menuOpen} aria-label="תפריט" onClick={() => setMenuOpen(value => !value)}>☰ <span>תפריט</span></button>;
+  const closePanel = <button type="button" className="panel-close" aria-label="סגור" onClick={() => setPanel(null)}>×</button>;
   if (screen === "home") {
     return (
       <main className="app-shell home-screen">
@@ -1197,14 +1203,17 @@ function App() {
             <span className="live-dot" />
             {completedGames} מתוך {tournament.games.length} משחקים הושלמו
           </div>
-          <button
-            className="text-button"
-            onClick={() =>
-              setTournament((current) => ({ ...current, paused: !current.paused }))
-            }
-          >
-            {tournament.paused ? "המשך טורניר" : "השהיית טורניר"}
-          </button>
+          <div className="menu-anchor">{menuToggle}
+            {menuOpen && <><button className="menu-backdrop" aria-label="סגור תפריט" onClick={dismissMenu}/><nav className="arena-menu" aria-label="תפריט טורניר">
+              {menuButton("⌂ בית", () => {setTournament(current => ({...current, paused:true})); setScreen("home");})}
+              {menuButton("♟ טורניר חדש", () => {setTournament(current => ({...current, paused:true})); setScreen("tournament-setup");})}
+              {menuButton("▤ משחקים", () => openPanel("matches"))}
+              {menuButton("🏆 טבלה", () => openPanel("standings"))}
+              {menuButton("↶ היסטוריית משחק", () => openPanel("replay"))}
+              {menuButton("↓ יצוא JSON", () => exportTournament(tournament))}
+              {menuButton("↓ יצוא PGN", () => downloadText("match.pgn", exportMatch(selectedGame)))}
+            </nav></>}
+          </div>
         </header>
         <div className="tournament-progress"><span style={{ width: `${progress}%` }} /></div>
         {storageError && <p role="alert">לא ניתן לשמור בדפדפן. מומלץ לייצא את התוצאות.</p>}
@@ -1217,12 +1226,12 @@ function App() {
               {selectedGame.thinking && selectedChess.turn() === "b" && <span className="thinking-badge">חושב...</span>}
             </div>
 
-            <div className={`board-frame ${tournament.paused ? "board-paused" : ""}`}>
+            <div className="board-frame">
               <div className="coordinate-board">
                 <div className="rank-labels" aria-hidden="true">
                   {[8, 7, 6, 5, 4, 3, 2, 1].map((rank) => <span key={rank}>{rank}</span>)}
                 </div>
-                <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
+                <div className="board-canvas">
                   <Chessboard
                     options={{
                       position: tournamentFen,
@@ -1240,9 +1249,7 @@ function App() {
                   {"abcdefgh".split("").map((file) => <span key={file}>{file}</span>)}
                 </div>
               </div>
-              {tournament.paused && (
-                <div className="pause-overlay"><span>Ⅱ</span><strong>הטורניר מושהה</strong></div>
-              )}
+
             </div>
 
             <div className="player-strip">
@@ -1252,7 +1259,7 @@ function App() {
             </div>
           </div>
 
-          <aside className="game-panel">
+          <aside className={`game-panel ${panel ? `panel-${panel}` : ""}`}>
             <div className="status-card">
               <p className="panel-label">משחק נבחר · #{selectedGame.number}</p>
               <h2>{selectedGame.white.toUpperCase()} נגד {selectedGame.black.toUpperCase()}</h2>
@@ -1279,16 +1286,16 @@ function App() {
                 games: fillSlots(current.games.map(item => item.id === selectedGame.id ? {...item, status: "queued", error: null} : item), tournamentSetup.concurrency)
               }))}>נסה שוב</button>}
               {selectedGame.pgn && <button className="text-button" onClick={() => downloadText("match.pgn", exportMatch(selectedGame))}>PGN</button>}
-              <p dir="ltr">{selectedGame.history?.join(" ")}</p>
-              <div className="game-controls">
+              <div className="tournament-replay arena-drawer">{closePanel}<p dir="ltr" className="replay-history">{selectedGame.history?.join(" ")}</p>
+              <div className="game-controls replay-controls">
                 <button className="text-button" disabled={(tournamentReviewPly ?? selectedGame.history.length) === 0} onClick={() => setTournamentReviewPly(Math.max(0,(tournamentReviewPly ?? selectedGame.history.length)-1))}>◀</button>
                 <span dir="ltr">{tournamentReviewPly ?? selectedGame.history.length} / {selectedGame.history.length}</span>
                 <button className="text-button" disabled={tournamentReviewPly === null} onClick={() => setTournamentReviewPly(tournamentReviewPly+1 >= selectedGame.history.length ? null : tournamentReviewPly+1)}>▶</button>
                 <button className="text-button" onClick={() => setTournamentReviewPly(null)}>LIVE</button>
-              </div>
+              </div></div>
             </div>
 
-            <div className="history-card tournament-games-card">
+            <div className="history-card tournament-games-card arena-drawer">{closePanel}
               <div className="panel-heading">
                 <p className="panel-label">בחירת משחק לצפייה</p>
                 <span>{tournament.games.filter((item) => item.status === "active").length} פעילים</span>
@@ -1299,7 +1306,7 @@ function App() {
                     type="button"
                     key={item.id}
                     className={item.id === selectedGame.id ? "selected" : ""}
-                    onClick={() => {setTournamentReviewPly(null); setSelectedTournamentGame(item.id);}}
+                    onClick={() => {setTournamentReviewPly(null); setSelectedTournamentGame(item.id); setPanel(null);}}
                   >
                     <span className={`game-state-dot ${item.status}`} />
                     <strong>#{item.number}</strong>
@@ -1317,7 +1324,7 @@ function App() {
               </div>
             </div>
 
-            <div className="history-card tournament-standing-card">
+            <div className="history-card tournament-standing-card arena-drawer">{closePanel}
               <div className="panel-heading">
                 <p className="panel-label">טבלת ביניים</p>
                 <span>{tournament.results.length} הושלמו</span>
@@ -1342,10 +1349,9 @@ function App() {
               >
                 {tournament.paused ? "▶ המשך" : "Ⅱ השהיה"}
               </button>
-              <button className="secondary-button" onClick={() => exportTournament(tournament)}>JSON</button>
-              <button className="danger-button" onClick={() => {setTournament(current => ({...current, paused: true})); setScreen("home");}}>
-                יציאה מהטורניר
-              </button>
+              <button className="secondary-button" onClick={() => openPanel("matches")}>♟ משחקים</button>
+              <button className="secondary-button" onClick={() => openPanel("standings")}>🏆 טבלה</button>
+              <button className="secondary-button" onClick={() => openPanel("replay")}>↶ מהלכים</button>
             </div>
           </aside>
         </section>
@@ -1363,7 +1369,21 @@ function App() {
           <span className="live-dot" />
           {setup.whitePlayer === "human" ? "אתם" : setup.whiteAiProvider} נגד {setup.blackPlayer === "ai" ? setup.blackAiProvider : "שחקן"}
         </div>
-        <button className="text-button" onClick={() => setScreen("setup")}>שינוי שחקנים</button>
+        <div className="menu-anchor">{menuToggle}
+          {menuOpen && <><button className="menu-backdrop" aria-label="סגור תפריט" onClick={dismissMenu}/><nav className="arena-menu" aria-label="תפריט משחק">
+            {menuButton("⌂ בית", () => setScreen("home"))}
+            {menuButton("♟ משחק חדש / הגדרות", () => setScreen("setup"))}
+            {menuButton("↕ הפוך לוח", () => setFlipped(value => !value))}
+            {menuButton("↶ ביטול מהלך", undoMove, !gameHistory.length || !!clockDisplay || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai"))}
+            {menuButton("⚑ כניעה", resign, !!manualResult || game.isGameOver() || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai"))}
+            {menuButton("½ תיקו", agreeDraw, !!manualResult || game.isGameOver() || setup.whitePlayer !== "human" || setup.blackPlayer !== "human")}
+            {menuButton("↓ PGN", exportCurrent)}
+            {menuButton("↓ FEN", () => downloadText("position.fen", shownFen))}
+            <label className="promotion-menu"><span>הכתרת חייל</span><select value={promotion} onChange={e => setPromotion(e.target.value)}>
+              <option value="q">♕ מלכה</option><option value="r">♖ צריח</option><option value="b">♗ רץ</option><option value="n">♘ פרש</option>
+            </select></label>
+          </nav></>}
+        </div>
       </header>
 
       <section className="game-layout">
@@ -1379,12 +1399,12 @@ function App() {
             )}
           </div>
 
-          <div className={`board-frame ${isPaused ? "board-paused" : ""}`}>
+          <div className="board-frame">
             <div className="coordinate-board">
               <div className="rank-labels" aria-hidden="true">
                 {displayedRanks.map((rank) => <span key={rank}>{rank}</span>)}
               </div>
-              <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
+              <div className="board-canvas">
                 <Chessboard
                   options={{
                     position: shownFen,
@@ -1404,7 +1424,7 @@ function App() {
                 {displayedFiles.map((file) => <span key={file}>{file}</span>)}
               </div>
             </div>
-            {isPaused && reviewPly === null && <div className="pause-overlay"><span>Ⅱ</span><strong>המשחק מושהה</strong></div>}
+
           </div>
 
           <div className="player-strip">
@@ -1419,13 +1439,14 @@ function App() {
           </div>
         </div>
 
-        <aside className="game-panel">
+        <aside className={`game-panel ${panel ? `panel-${panel}` : ""}`}>
           <div className="status-card">
             <p className="panel-label">מצב המשחק</p>
-            <h2 className={isLoading ? "loading-text" : ""}>{manualResult ? `${status} (${manualResult})` : status}</h2>
+            <h2 className={isLoading ? "loading-text" : ""}>{manualResult ? `${status} (${manualResult})` : isPaused ? `Ⅱ ${status}` : status}</h2>
+            {hint && <small className="hint-result" dir="ltr">{hint}</small>}
           </div>
 
-          <div className="history-card">
+          <div className="history-card main-history arena-drawer">{closePanel}
             <div className="panel-heading">
               <p className="panel-label">היסטוריית מהלכים</p>
               <span>{Math.ceil(gameHistory.length / 2)} מהלכים</span>
@@ -1460,25 +1481,15 @@ function App() {
             <button className="danger-button" onClick={resetGame}>↻ התחלה מחדש</button>
           </div>
           <div className="game-controls">
-            <button className="secondary-button" onClick={() => setFlipped(value => !value)}>↕ הפוך לוח</button>
-            <button className="secondary-button" disabled={!gameHistory.length || !!clockDisplay || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={undoMove}>↶ ביטול מהלך</button>
-            <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={resign}>כניעה</button>
-            <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || setup.whitePlayer !== "human" || setup.blackPlayer !== "human"} onClick={agreeDraw}>תיקו</button>
+            <button className="secondary-button" onClick={() => openPanel("history")}>▤ מהלכים</button>
             <button className="secondary-button" disabled={hintBusy || (!!clockDisplay && !manualResult && !game.isGameOver())} onClick={analyzePosition}>{hintBusy ? "מנתח..." : "ניתוח עמדה"}</button>
-            {hint && <strong dir="ltr">{hint}</strong>}
-            <button className="secondary-button" onClick={exportCurrent}>PGN</button>
-            <button className="secondary-button" onClick={() => downloadText("position.fen", shownFen)}>FEN</button>
           </div>
-          <div className="game-controls">
+          <div className="game-controls replay-controls">
             <button className="text-button" disabled={(reviewPly ?? gameHistory.length) === 0} onClick={() => reviewAt(Math.max(0,(reviewPly ?? gameHistory.length)-1))}>◀</button>
             <span dir="ltr">{reviewPly ?? gameHistory.length} / {gameHistory.length}</span>
             <button className="text-button" disabled={reviewPly === null} onClick={() => reviewAt(Math.min(gameHistory.length,reviewPly+1))}>▶</button>
             <button className="text-button" onClick={() => reviewAt(gameHistory.length)}>סוף</button>
           </div>
-          <label className="field-card"><span>הכתרת חייל</span><select value={promotion} onChange={e => setPromotion(e.target.value)}>
-            <option value="q">♕ מלכה</option><option value="r">♖ צריח</option><option value="b">♗ רץ</option><option value="n">♘ פרש</option>
-          </select></label>
-          <button className="text-button centered-button" onClick={() => setScreen("setup")}>חזרה להגדרות</button>
         </aside>
       </section>
     </main>
