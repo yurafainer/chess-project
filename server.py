@@ -1,8 +1,9 @@
-import re
+import io
 import time
 from pathlib import Path
 
 import chess
+import chess.pgn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -89,29 +90,21 @@ def check_provider(request: ProviderCheckRequest):
 
 
 def parse_legal_move(board: chess.Board, raw_response: str) -> chess.Move | None:
-    candidates = re.findall(
-        r"\b(?:[a-h][1-8][a-h][1-8][qrbn]?|O-O-O|O-O|0-0-0|0-0|"
-        r"[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)\b",
-        raw_response,
-        flags=re.IGNORECASE,
-    )
-    if raw_response.strip():
-        candidates.insert(0, raw_response.strip())
-
-    for candidate in dict.fromkeys(candidates):
-        cleaned = candidate.strip().rstrip(".,;")
-        try:
-            move = chess.Move.from_uci(cleaned.lower())
-            if move in board.legal_moves:
-                return move
-        except ValueError:
-            pass
-        try:
-            move = board.parse_san(cleaned.replace("0", "O"))
-            if move in board.legal_moves:
-                return move
-        except ValueError:
-            pass
+    cleaned = raw_response.strip().strip("`").strip().rstrip(".,;")
+    # A response containing several candidate moves is ambiguous: retry rather
+    # than silently choosing a move on behalf of the contestant.
+    try:
+        move = chess.Move.from_uci(cleaned.lower())
+        if move in board.legal_moves:
+            return move
+    except ValueError:
+        pass
+    try:
+        move = board.parse_san(cleaned.replace("0", "O"))
+        if move in board.legal_moves:
+            return move
+    except ValueError:
+        pass
     return None
 
 
@@ -128,8 +121,17 @@ def make_ai_move(request: MoveRequest):
         raise HTTPException(status_code=400, detail="Unknown difficulty.")
     if request.provider.lower() not in {item.key for item in provider_catalog()}:
         raise HTTPException(status_code=400, detail="Unknown AI provider.")
-    if board.is_game_over():
-        return {"game_over": True, "result": board.result()}
+    if request.pgn_history.strip():
+        try:
+            history = chess.pgn.read_game(io.StringIO(request.pgn_history))
+            if history is None or history.errors or history.end().board().fen() != board.fen():
+                raise ValueError("PGN and FEN do not match")
+            board = history.end().board()
+        except (ValueError, TypeError) as error:
+            raise HTTPException(status_code=400, detail="Invalid or inconsistent move history.") from error
+    if board.is_game_over() or board.is_repetition(3) or board.is_fifty_moves():
+        outcome = board.outcome()
+        return {"game_over": True, "result": outcome.result() if outcome else "1/2-1/2"}
 
     base_prompt = (
         f"Current position (FEN): {request.fen}\n"
