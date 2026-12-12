@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import httpx
 from google import genai
-from google.genai import types
+from google.genai import types, errors
 
 
 class ProviderError(RuntimeError):
@@ -87,16 +87,19 @@ def _gemini(prompt: str) -> str:
         api_key=api_key,
         http_options=types.HttpOptions(timeout=45_000),
     )
-    response = client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.1,
-            max_output_tokens=300,
-        ),
-    )
-    return response.text or ""
+    try:
+        response = client.models.generate_content(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.1,
+                max_output_tokens=300,
+            ),
+        )
+        return response.text or ""
+    finally:
+        client.close()
 
 
 def _openai(prompt: str) -> str:
@@ -108,7 +111,7 @@ def _openai(prompt: str) -> str:
             "model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
             "instructions": SYSTEM_PROMPT,
             "input": prompt,
-            "max_output_tokens": 30,
+            "max_output_tokens": 512,
         },
         timeout=20,
     )
@@ -265,11 +268,12 @@ def request_move(provider: str, prompt: str) -> str:
             raise ProviderError(f"{provider} returned an empty response.")
         return response_text.strip().replace("`", "")
     except httpx.HTTPStatusError as error:
-        detail = error.response.text[:500]
         raise ProviderError(
-            f"{provider} API returned HTTP {error.response.status_code}: {detail}"
+            f"{provider} API returned HTTP {error.response.status_code}"
         ) from error
+    except errors.APIError as error:
+        raise ProviderError(f"{provider} API returned an error (code {error.code}).") from error
     except httpx.HTTPError as error:
-        raise ProviderError(f"{provider} connection failed: {error}") from error
+        raise ProviderError(f"{provider} connection failed.") from error
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise ProviderError(f"{provider} returned an unexpected response format.") from error
