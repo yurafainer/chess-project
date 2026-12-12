@@ -3,7 +3,7 @@ import { Chess } from "chess.js";
 import { Chessboard } from "react-chessboard";
 import axios from "axios";
 import { useStockfish } from "./hooks/useStockfish";
-import { createSchedule, fillSlots, rankedStandings } from "./arenaRules";
+import { createSchedule, fillSlots, rankedStandings, tournamentMetrics, canWinOnTime } from "./arenaRules";
 import "./App.css";
 
 const API_URL =
@@ -103,6 +103,7 @@ function App() {
   const [hintBusy, setHintBusy] = useState(false);
   const hintEpoch = useRef(0);
   const [selectedTournamentGame, setSelectedTournamentGame] = useState(null);
+  const [tournamentReviewPly, setTournamentReviewPly] = useState(null);
   const tournamentMovesInFlight = useRef(new Set());
   const { getBestMoveForGame, stopEngine } = useStockfish();
   const invalidateMain = useCallback(() => {
@@ -252,9 +253,15 @@ function App() {
     setGameHistory(currentGame.history());
 
     if (currentGame.isCheckmate()) {
-      setStatus("מט! המשחק הסתיים.");
+      setStatus(currentGame.turn() === "w" ? "מט! שחור ניצח." : "מט! לבן ניצח.");
+    } else if (currentGame.isStalemate()) {
+      setStatus("תיקו — פט.");
+    } else if (currentGame.isThreefoldRepetition()) {
+      setStatus("תיקו — חזרה משולשת.");
+    } else if (currentGame.isInsufficientMaterial()) {
+      setStatus("תיקו — חוסר כלים.");
     } else if (currentGame.isDraw()) {
-      setStatus("תיקו.");
+      setStatus("תיקו — כלל 50 המסעים.");
     } else if (currentGame.inCheck()) {
       setStatus("שח!");
     } else {
@@ -268,10 +275,12 @@ function App() {
     difficulty,
     engineKey = "main",
   ) => {
+    const started = performance.now();
+    const moveObject = (uci, attempts) => ({move: { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) }, attempts, latencyMs: Math.round(performance.now() - started)});
     if (provider === "stockfish") {
       const uci = await getBestMoveForGame(currentGame.fen(), difficulty, engineKey);
       if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error("Stockfish returned no legal move.");
-      return { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) };
+      return moveObject(uci, 1);
     }
 
     const response = await axios.post(`${API_URL}/api/move`, {
@@ -284,15 +293,15 @@ function App() {
     });
     if (response.data.game_over || !response.data.move_uci) throw new Error("AI did not return a move.");
     const uci = response.data.move_uci;
-    return { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) };
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error("Invalid AI move format.");
+    return moveObject(uci, response.data.attempts_used ?? 1);
   }, [getBestMoveForGame]);
 
   const flagFall = useCallback((board, color) => {
     freezeClock();
     invalidateMain();
     const winner = color === "w" ? "b" : "w";
-    const hasNonKing = board.board().flat().some(piece => piece && piece.color === winner && piece.type !== "k");
-    const result = hasNonKing ? (winner === "w" ? "1-0" : "0-1") : "1/2-1/2";
+    const result = canWinOnTime(board, winner) ? (winner === "w" ? "1-0" : "0-1") : "1/2-1/2";
     setManualResult(result);
     setStatus(result === "1/2-1/2" ? "תיקו — הזמן אזל" : "הזמן אזל");
     setIsPaused(false);
@@ -352,7 +361,7 @@ function App() {
       );
 
       if (epoch !== mainEpoch.current) return;
-      const moveResult = gameCopy.move(aiMove);
+      const moveResult = gameCopy.move(aiMove.move);
 
       if (!moveResult) {
         setStatus("ה-AI החזיר מהלך לא חוקי.");
@@ -554,6 +563,7 @@ function App() {
       running: true,
       paused: false,
     });
+    setTournamentReviewPly(null);
     setSelectedTournamentGame(games[0]?.id ?? null);
     setScreen("tournament");
   };
@@ -592,7 +602,7 @@ function App() {
               tournamentSetup.difficulty,
               tournamentGame.id,
             );
-            currentGame.move(aiMove);
+            currentGame.move(aiMove.move);
             const gameFinished = currentGame.isGameOver();
             let result = null;
             if (gameFinished) {
@@ -620,6 +630,7 @@ function App() {
                       history: currentGame.history(),
                       thinking: false,
                       error: null,
+                      telemetry: [...(item.telemetry ?? []), {provider, attempts: aiMove.attempts, latencyMs: aiMove.latencyMs, failed: false}],
                       status: gameFinished ? "completed" : "active",
                       result,
                     }
@@ -652,7 +663,7 @@ function App() {
                 results = [
                   ...current.results,
                   {
-                    ...tournamentGame,
+                    ...games.find(item => item.id === tournamentGame.id),
                     result,
                     moves: currentGame.history().length,
                     pgn: currentGame.pgn(),
@@ -679,7 +690,7 @@ function App() {
               ...current,
               games: fillSlots(current.games.map((item) =>
                 item.id === tournamentGame.id
-                  ? { ...item, status: "blocked", thinking: false, error: typeof detail === "string" ? detail : `${provider} לא הצליח לחשב מהלך` }
+                  ? { ...item, status: "blocked", thinking: false, telemetry: [...(item.telemetry ?? []), {provider, failed: true, attempts: error.response?.status === 422 ? 3 : 0}], error: typeof detail === "string" ? detail : `${provider} לא הצליח לחשב מהלך` }
                   : item
               ), tournamentSetup.concurrency),
             }));
@@ -751,6 +762,7 @@ function App() {
             </button>
             {tournament && <button className="ghost-button" onClick={() => {
               setTournamentSetup(tournament.setup ?? tournamentSetup);
+              setTournamentReviewPly(null);
               setSelectedTournamentGame(tournament.games[0]?.id);
               setTournament(current => ({...current, paused: true}));
               setScreen(tournament.running ? "tournament" : "tournament-results");
@@ -1086,6 +1098,7 @@ function App() {
 
   if (screen === "tournament-results" && tournament) {
     const sortedStandings = rankedStandings(tournament);
+    const metrics = tournamentMetrics(tournament);
     const leaders = sortedStandings.filter(row => row.points === sortedStandings[0].points && row.tieBreak === sortedStandings[0].tieBreak);
 
     return (
@@ -1113,9 +1126,9 @@ function App() {
               <span>מקום</span><span>משתתף</span><span>מש׳</span>
               <span>ניצ׳</span><span>תיקו</span><span>הפס׳</span><span>נק׳ (SB)</span>
             </div>
-            {sortedStandings.map((row, index) => (
-              <div className={`standings-row ${index === 0 ? "winner-row" : ""}`} key={row.player}>
-                <span>{index === 0 ? "🏆" : index + 1}</span>
+            {sortedStandings.map((row) => (
+              <div className={`standings-row ${leaders.includes(row) ? "winner-row" : ""}`} key={row.player}>
+                <span>{leaders.includes(row) ? "🏆" : sortedStandings.findIndex(item => item.points === row.points && item.tieBreak === row.tieBreak) + 1}</span>
                 <strong>{row.player.toUpperCase()}</strong>
                 <span>{row.played}</span>
                 <span>{row.wins}</span>
@@ -1127,6 +1140,10 @@ function App() {
           </div>
 
           <div className="match-results">
+            <h2>ביצועי המנועים</h2>
+            {metrics.map(row => <div className="match-result" key={row.provider}>
+              <strong>{row.provider.toUpperCase()}</strong><span>{row.moves} מהלכים</span><span>{row.averageMs === null ? "—" : `${row.averageMs}ms`}</span><span>{row.illegal} תשובות לא חוקיות</span><span>{row.failures} תקלות</span>
+            </div>)}
             <h2>תוצאות המשחקים</h2>
             {tournament.results.map((result, index) => (
               <div className="match-result" key={`${result.white}-${result.black}-${index}`}>
@@ -1161,6 +1178,9 @@ function App() {
       tournament.games.find((item) => item.id === selectedTournamentGame) ??
       tournament.games[0];
     const selectedChess = new Chess(selectedGame.fen);
+    const replayBoard = new Chess();
+    if (tournamentReviewPly !== null) selectedGame.history.slice(0, tournamentReviewPly).forEach(move => replayBoard.move(move));
+    const tournamentFen = tournamentReviewPly === null ? selectedGame.fen : replayBoard.fen();
     const sortedStandings = rankedStandings(tournament);
     const completedGames = tournament.games.filter(
       (item) => item.status === "completed",
@@ -1205,7 +1225,7 @@ function App() {
                 <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
                   <Chessboard
                     options={{
-                      position: selectedGame.fen,
+                      position: tournamentFen,
                       boardOrientation: "white",
                       showNotation: false,
                       allowDragging: false,
@@ -1260,6 +1280,12 @@ function App() {
               }))}>נסה שוב</button>}
               {selectedGame.pgn && <button className="text-button" onClick={() => downloadText("match.pgn", exportMatch(selectedGame))}>PGN</button>}
               <p dir="ltr">{selectedGame.history?.join(" ")}</p>
+              <div className="game-controls">
+                <button className="text-button" disabled={(tournamentReviewPly ?? selectedGame.history.length) === 0} onClick={() => setTournamentReviewPly(Math.max(0,(tournamentReviewPly ?? selectedGame.history.length)-1))}>◀</button>
+                <span dir="ltr">{tournamentReviewPly ?? selectedGame.history.length} / {selectedGame.history.length}</span>
+                <button className="text-button" disabled={tournamentReviewPly === null} onClick={() => setTournamentReviewPly(tournamentReviewPly+1 >= selectedGame.history.length ? null : tournamentReviewPly+1)}>▶</button>
+                <button className="text-button" onClick={() => setTournamentReviewPly(null)}>LIVE</button>
+              </div>
             </div>
 
             <div className="history-card tournament-games-card">
@@ -1273,7 +1299,7 @@ function App() {
                     type="button"
                     key={item.id}
                     className={item.id === selectedGame.id ? "selected" : ""}
-                    onClick={() => setSelectedTournamentGame(item.id)}
+                    onClick={() => {setTournamentReviewPly(null); setSelectedTournamentGame(item.id);}}
                   >
                     <span className={`game-state-dot ${item.status}`} />
                     <strong>#{item.number}</strong>
@@ -1435,7 +1461,7 @@ function App() {
           </div>
           <div className="game-controls">
             <button className="secondary-button" onClick={() => setFlipped(value => !value)}>↕ הפוך לוח</button>
-            <button className="secondary-button" disabled={!gameHistory.length || !!clockDisplay} onClick={undoMove}>↶ ביטול מהלך</button>
+            <button className="secondary-button" disabled={!gameHistory.length || !!clockDisplay || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={undoMove}>↶ ביטול מהלך</button>
             <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={resign}>כניעה</button>
             <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || setup.whitePlayer !== "human" || setup.blackPlayer !== "human"} onClick={agreeDraw}>תיקו</button>
             <button className="secondary-button" disabled={hintBusy || (!!clockDisplay && !manualResult && !game.isGameOver())} onClick={analyzePosition}>{hintBusy ? "מנתח..." : "ניתוח עמדה"}</button>
