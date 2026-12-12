@@ -24,10 +24,24 @@ export function useStockfish() {
       readyResolve: null,
       readyPromise: null,
     };
-    engine.readyPromise = new Promise((resolve) => {
-      engine.readyResolve = resolve;
+    engine.readyPromise = new Promise((resolve, reject) => {
+      const timeout = window.setTimeout(() => fail(new Error("Stockfish initialization timed out.")), 15_000);
+      engine.readyResolve = () => { window.clearTimeout(timeout); resolve(); };
+      engine.readyReject = (error) => { window.clearTimeout(timeout); reject(error); };
     });
     enginesRef.current.set(engineKey, engine);
+
+    const fail = (error) => {
+      if (enginesRef.current.get(engineKey) === engine) enginesRef.current.delete(engineKey);
+      engine.readyReject?.(error);
+      if (engine.pending) {
+        window.clearTimeout(engine.pending.timeout);
+        engine.pending.reject(error);
+        engine.pending = null;
+      }
+      worker.terminate();
+    };
+    engine.dispose = fail;
 
     worker.onmessage = (event) => {
       if (typeof event.data !== "string") return;
@@ -36,6 +50,7 @@ export function useStockfish() {
       if (line === "readyok") {
         engine.readyResolve?.();
         engine.readyResolve = null;
+        engine.readyReject = null;
       }
 
       if (line.startsWith("bestmove ")) {
@@ -48,13 +63,7 @@ export function useStockfish() {
       }
     };
 
-    worker.onerror = (error) => {
-      if (engine.pending) {
-        window.clearTimeout(engine.pending.timeout);
-        engine.pending.reject(new Error(error.message || "Stockfish failed to load."));
-        engine.pending = null;
-      }
-    };
+    worker.onerror = (error) => fail(new Error(error.message || "Stockfish failed to load."));
 
     worker.postMessage("uci");
     worker.postMessage("isready");
@@ -68,6 +77,7 @@ export function useStockfish() {
   ) => {
     await ensureWorker(engineKey);
     const engine = enginesRef.current.get(engineKey);
+    if (!engine) throw new Error("Stockfish was stopped.");
     if (engine.pending) {
       throw new Error("Stockfish is already calculating a move.");
     }
@@ -79,9 +89,7 @@ export function useStockfish() {
 
     return new Promise((resolve, reject) => {
       const timeout = window.setTimeout(() => {
-        engine.worker.postMessage("stop");
-        engine.pending = null;
-        reject(new Error("Stockfish calculation timed out."));
+        engine.dispose(new Error("Stockfish calculation timed out."));
       }, 20_000);
 
       engine.pending = { resolve, reject, timeout };
@@ -97,14 +105,13 @@ export function useStockfish() {
 
   useEffect(() => () => {
     for (const engine of enginesRef.current.values()) {
-      if (engine.pending) {
-        window.clearTimeout(engine.pending.timeout);
-        engine.pending.reject(new Error("Stockfish was stopped."));
-      }
-      engine.worker.terminate();
+      engine.dispose(new Error("Stockfish was stopped."));
     }
     enginesRef.current.clear();
   }, []);
 
-  return { getBestMove, getBestMoveForGame };
+  const stopEngine = useCallback((key) => {
+    enginesRef.current.get(key)?.dispose(new Error("Stockfish was stopped."));
+  }, []);
+  return { getBestMove, getBestMoveForGame, stopEngine };
 }
