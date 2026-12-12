@@ -32,7 +32,7 @@ const aiOptions = [
 const defaultTournamentSetup = {
   participants: ["stockfish"],
   difficulty: "medium",
-  gamesPerPairing: 1,
+  gamesPerPairing: 2,
   concurrency: 2,
   moveDelay: 100,
 };
@@ -42,7 +42,7 @@ const createSchedule = (participants, gamesPerPairing) => {
   for (let first = 0; first < participants.length; first += 1) {
     for (let second = first + 1; second < participants.length; second += 1) {
       for (let gameNumber = 0; gameNumber < gamesPerPairing; gameNumber += 1) {
-        const reverseColors = gameNumber % 2 === 1;
+        const reverseColors = (gameNumber + first + second) % 2 === 1;
         matches.push({
           white: reverseColors ? participants[second] : participants[first],
           black: reverseColors ? participants[first] : participants[second],
@@ -54,8 +54,61 @@ const createSchedule = (participants, gamesPerPairing) => {
   return matches;
 };
 
+const STORAGE_KEY = "ai-chess-tournament-v2";
+const readTournament = () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (!saved?.tournament?.games?.length || !saved.tournament.runId || !saved.setup) return null;
+    return { setup: saved.setup, tournament: {
+      ...saved.tournament, paused: true,
+      games: saved.tournament.games.map(game => ({ ...game, thinking: false })),
+    }};
+  } catch { return null; }
+};
+const fillSlots = (games, concurrency) => {
+  let slots = concurrency - games.filter(game => game.status === "active").length;
+  return games.map(game => {
+    if (slots > 0 && game.status === "queued") {
+      slots -= 1;
+      return { ...game, status: "active" };
+    }
+    return game;
+  });
+};
+const rankedStandings = (tournament) => Object.values(tournament.standings).map(row => {
+  let tieBreak = 0;
+  for (const game of tournament.results) {
+    if (game.white !== row.player && game.black !== row.player) continue;
+    const white = game.white === row.player;
+    const opponent = white ? game.black : game.white;
+    const score = game.result === "draw" ? 0.5 : game.result === (white ? "white" : "black") ? 1 : 0;
+    tieBreak += score * tournament.standings[opponent].points;
+  }
+  return { ...row, tieBreak };
+}).sort((a,b) => b.points - a.points || b.tieBreak - a.tieBreak || a.player.localeCompare(b.player));
+const downloadText = (filename, content, type = "text/plain") => {
+  const url = URL.createObjectURL(new Blob([content], {type}));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+const exportTournament = tournament => downloadText("ai-chess-tournament.json", JSON.stringify(tournament, null, 2), "application/json");
+const exportMatch = match => {
+  const board = new Chess();
+  if (match.pgn) board.loadPgn(match.pgn);
+  board.setHeader("White", match.white);
+  board.setHeader("Black", match.black);
+  board.setHeader("Result", match.result === "white" ? "1-0" : match.result === "black" ? "0-1" : match.result === "draw" ? "1/2-1/2" : "*");
+  return board.pgn();
+};
+
 function App() {
-  const [screen, setScreen] = useState("home");
+  const [screen, setScreenState] = useState("home");
+  const [savedTournament] = useState(readTournament);
+  const mainEpoch = useRef(0);
+  const mainBusy = useRef(false);
   const [setup, setSetup] = useState(defaultSetup);
   const [game, setGame] = useState(() => new Chess());
   const [gameHistory, setGameHistory] = useState([]);
@@ -69,11 +122,36 @@ function App() {
     stockfish: { status: "available", detail: "פועל מקומית בדפדפן" },
   });
   const [isCheckingProviders, setIsCheckingProviders] = useState(false);
-  const [tournamentSetup, setTournamentSetup] = useState(defaultTournamentSetup);
-  const [tournament, setTournament] = useState(null);
+  const [tournamentSetup, setTournamentSetup] = useState(() => savedTournament?.setup ?? defaultTournamentSetup);
+  const [tournament, setTournament] = useState(() => savedTournament?.tournament ?? null);
+  const [storageError, setStorageError] = useState(false);
+  const [promotion, setPromotion] = useState("q");
+  const [flipped, setFlipped] = useState(false);
+  const [reviewPly, setReviewPly] = useState(null);
+  const [manualResult, setManualResult] = useState(null);
   const [selectedTournamentGame, setSelectedTournamentGame] = useState(null);
   const tournamentMovesInFlight = useRef(new Set());
-  const { getBestMoveForGame } = useStockfish();
+  const { getBestMoveForGame, stopEngine } = useStockfish();
+  const invalidateMain = useCallback(() => {
+    mainEpoch.current += 1;
+    mainBusy.current = false;
+    stopEngine("main");
+    setIsLoading(false);
+  }, [stopEngine]);
+  const setScreen = useCallback(next => {
+    invalidateMain();
+    setScreenState(next);
+  }, [invalidateMain]);
+  useEffect(() => {
+    if (!tournament) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({setup: tournament.setup ?? tournamentSetup, tournament}));
+      setStorageError(false);
+    } catch { setStorageError(true); }
+  }, [tournament, tournamentSetup]);
+  useEffect(() => {
+    if (screen === "tournament" && tournament && !tournament.running) setScreen("tournament-results");
+  }, [screen, tournament, setScreen]);
 
   useEffect(() => {
     const updateBoardWidth = () => {
@@ -87,7 +165,7 @@ function App() {
 
   useEffect(() => {
     axios
-      .get(`${API_URL}/api/providers`)
+      .get(`${API_URL}/api/providers`, { timeout: 10_000 })
       .then((response) => {
         setProviders(response.data.providers ?? []);
         setProvidersError("");
@@ -206,21 +284,28 @@ function App() {
     engineKey = "main",
   ) => {
     if (provider === "stockfish") {
-      return getBestMoveForGame(currentGame.fen(), difficulty, engineKey);
+      const uci = await getBestMoveForGame(currentGame.fen(), difficulty, engineKey);
+      if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error("Stockfish returned no legal move.");
+      return { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) };
     }
 
     const response = await axios.post(`${API_URL}/api/move`, {
       fen: currentGame.fen(),
-      pgn_history: currentGame.history().join(" "),
+      pgn_history: currentGame.pgn(),
       provider,
       difficulty,
     }, {
-      timeout: 20_000,
+      timeout: 95_000,
     });
-    return response.data.move ?? response.data.move_san ?? response.data.move_uci;
+    if (response.data.game_over || !response.data.move_uci) throw new Error("AI did not return a move.");
+    const uci = response.data.move_uci;
+    return { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) };
   }, [getBestMoveForGame]);
 
   const triggerAIMove = useCallback(async (currentGame) => {
+    if (mainBusy.current) return;
+    mainBusy.current = true;
+    const epoch = mainEpoch.current;
     const activeProvider =
       currentGame.turn() === "w" ? setup.whiteAiProvider : setup.blackAiProvider;
 
@@ -232,6 +317,7 @@ function App() {
         await new Promise((resolve) => setTimeout(resolve, setup.moveDelay));
       }
 
+      if (epoch !== mainEpoch.current) return;
       const gameCopy = new Chess();
       gameCopy.loadPgn(currentGame.pgn());
       const aiMove = await requestAIMove(
@@ -240,16 +326,19 @@ function App() {
         setup.difficulty,
       );
 
+      if (epoch !== mainEpoch.current) return;
       const moveResult = gameCopy.move(aiMove);
 
       if (!moveResult) {
         setStatus("ה-AI החזיר מהלך לא חוקי.");
+        setIsPaused(true);
         return;
       }
 
       setGame(gameCopy);
       updateGameStatus(gameCopy);
     } catch (error) {
+      if (epoch !== mainEpoch.current) return;
       console.error("Error fetching AI move:", error);
       const detail = error.response?.data?.detail;
       setStatus(
@@ -259,22 +348,26 @@ function App() {
       );
       setIsPaused(true);
     } finally {
-      setIsLoading(false);
+      if (epoch === mainEpoch.current) {
+        mainBusy.current = false;
+        setIsLoading(false);
+      }
     }
   }, [requestAIMove, setup.blackAiProvider, setup.difficulty, setup.moveDelay, setup.whiteAiProvider, updateGameStatus]);
 
   useEffect(() => {
-    if (screen !== "game" || isPaused || isLoading || game.isGameOver()) return;
+    if (screen !== "game" || isPaused || isLoading || manualResult || reviewPly !== null || game.isGameOver()) return;
 
     const activePlayer = game.turn() === "w" ? setup.whitePlayer : setup.blackPlayer;
     if (activePlayer !== "ai") return;
 
     const timer = window.setTimeout(() => triggerAIMove(game), 0);
     return () => window.clearTimeout(timer);
-  }, [game, isLoading, isPaused, screen, setup.blackPlayer, setup.whitePlayer, triggerAIMove]);
+  }, [game, isLoading, isPaused, manualResult, reviewPly, screen, setup.blackPlayer, setup.whitePlayer, triggerAIMove]);
 
   const onDrop = (sourceSquare, targetSquare) => {
-    if (isLoading || isPaused || game.isGameOver()) return false;
+    const activePlayer = game.turn() === "w" ? setup.whitePlayer : setup.blackPlayer;
+    if (activePlayer !== "human" || mainBusy.current || isLoading || isPaused || manualResult || reviewPly !== null || game.isGameOver() || !targetSquare) return false;
 
     const gameCopy = new Chess();
     gameCopy.loadPgn(game.pgn());
@@ -283,7 +376,7 @@ function App() {
       const move = gameCopy.move({
         from: sourceSquare,
         to: targetSquare,
-        promotion: "q",
+        promotion,
       });
 
       if (!move) return false;
@@ -298,6 +391,9 @@ function App() {
   };
 
   const resetGame = () => {
+    invalidateMain();
+    setManualResult(null);
+    setReviewPly(null);
     const newGame = new Chess();
     setGame(newGame);
     setGameHistory([]);
@@ -306,6 +402,49 @@ function App() {
     setIsPaused(false);
   };
 
+  const pauseMain = () => {
+    if (!isPaused) invalidateMain();
+    setIsPaused(!isPaused);
+    if (isPaused) setReviewPly(null);
+  };
+  const undoMove = () => {
+    invalidateMain();
+    const copy = new Chess();
+    copy.loadPgn(game.pgn());
+    if (!copy.undo()) return;
+    if (setup.whitePlayer !== setup.blackPlayer && (copy.turn() === "w" ? setup.whitePlayer : setup.blackPlayer) === "ai") copy.undo();
+    setManualResult(null);
+    setReviewPly(null);
+    setIsPaused(true);
+    setGame(copy);
+    updateGameStatus(copy);
+  };
+  const reviewAt = ply => {
+    invalidateMain();
+    setIsPaused(true);
+    setReviewPly(ply === gameHistory.length ? null : ply);
+  };
+  const visibleGame = new Chess();
+  if (reviewPly !== null) gameHistory.slice(0, reviewPly).forEach(move => visibleGame.move(move));
+  const shownFen = reviewPly === null ? game.fen() : visibleGame.fen();
+  const resign = () => {
+    const color = setup.whitePlayer === "human" && setup.blackPlayer === "ai" ? "w" :
+      setup.blackPlayer === "human" && setup.whitePlayer === "ai" ? "b" : game.turn();
+    if (!window.confirm("לוותר על המשחק?")) return;
+    invalidateMain();
+    setManualResult(color === "w" ? "0-1" : "1-0");
+    setStatus(color === "w" ? "ניצחון לשחור — כניעה" : "ניצחון ללבן — כניעה");
+    setIsPaused(false);
+    setReviewPly(null);
+  };
+  const exportCurrent = () => {
+    const copy = new Chess();
+    copy.loadPgn(game.pgn());
+    copy.setHeader("White", setup.whitePlayer === "human" ? "Human" : setup.whiteAiProvider);
+    copy.setHeader("Black", setup.blackPlayer === "human" ? "Human" : setup.blackAiProvider);
+    copy.setHeader("Result", manualResult ?? (game.isCheckmate() ? (game.turn() === "w" ? "0-1" : "1-0") : game.isDraw() ? "1/2-1/2" : "*"));
+    downloadText("ai-chess-game.pgn", copy.pgn());
+  };
   const startGame = () => {
     resetGame();
     setScreen("game");
@@ -328,9 +467,12 @@ function App() {
       tournamentSetup.participants,
       tournamentSetup.gamesPerPairing,
     );
+    if (!schedule.length) return;
+    if (tournament?.running && !window.confirm("להחליף טורניר קיים?")) return;
+    const runId = globalThis.crypto?.randomUUID?.() ?? String(Date.now());
     const games = schedule.map((match, index) => ({
       ...match,
-      id: `game-${index + 1}`,
+      id: `${runId}-game-${index + 1}`,
       number: index + 1,
       status: index < tournamentSetup.concurrency ? "active" : "queued",
       fen: new Chess().fen(),
@@ -348,6 +490,8 @@ function App() {
 
     tournamentMovesInFlight.current.clear();
     setTournament({
+      runId,
+      setup: {...tournamentSetup},
       schedule,
       games,
       standings,
@@ -374,7 +518,7 @@ function App() {
           const provider =
             currentGame.turn() === "w" ? tournamentGame.white : tournamentGame.black;
 
-          setTournament((current) => ({
+          setTournament((current) => current?.runId !== tournament.runId ? current : ({
             ...current,
             games: current.games.map((item) =>
               item.id === tournamentGame.id ? { ...item, thinking: true } : item
@@ -394,8 +538,7 @@ function App() {
               tournamentGame.id,
             );
             currentGame.move(aiMove);
-            const gameFinished =
-              currentGame.isGameOver() || currentGame.history().length >= 160;
+            const gameFinished = currentGame.isGameOver();
             let result = null;
             if (gameFinished) {
               result = currentGame.isCheckmate()
@@ -403,7 +546,9 @@ function App() {
                 : "draw";
             }
 
+            if (gameFinished) stopEngine(tournamentGame.id);
             setTournament((current) => {
+              if (current?.runId !== tournament.runId) return current;
               const latestGame = current.games.find(
                 (item) => item.id === tournamentGame.id,
               );
@@ -459,21 +604,10 @@ function App() {
                   },
                 ];
 
-                const activeCount = games.filter((item) => item.status === "active").length;
-                let slots = tournamentSetup.concurrency - activeCount;
-                games = games.map((item) => {
-                  if (slots > 0 && item.status === "queued") {
-                    slots -= 1;
-                    return { ...item, status: "active" };
-                  }
-                  return item;
-                });
+                games = fillSlots(games, tournamentSetup.concurrency);
               }
 
               const finished = games.every((item) => item.status === "completed");
-              if (finished) {
-                window.setTimeout(() => setScreen("tournament-results"), 0);
-              }
               return {
                 ...current,
                 games,
@@ -485,18 +619,14 @@ function App() {
           } catch (error) {
             console.error("Tournament move failed:", error);
             const detail = error.response?.data?.detail;
-            setTournament((current) => ({
+            stopEngine(tournamentGame.id);
+            setTournament((current) => current?.runId !== tournament.runId ? current : ({
               ...current,
-              paused: true,
-              games: current.games.map((item) =>
+              games: fillSlots(current.games.map((item) =>
                 item.id === tournamentGame.id
-                  ? {
-                      ...item,
-                      thinking: false,
-                      error: detail ?? `${provider} לא הצליח לחשב מהלך`,
-                    }
+                  ? { ...item, status: "blocked", thinking: false, error: typeof detail === "string" ? detail : `${provider} לא הצליח לחשב מהלך` }
                   : item
-              ),
+              ), tournamentSetup.concurrency),
             }));
           } finally {
             tournamentMovesInFlight.current.delete(tournamentGame.id);
@@ -512,6 +642,7 @@ function App() {
     tournamentSetup.concurrency,
     tournamentSetup.difficulty,
     tournamentSetup.moveDelay,
+    stopEngine,
   ]);
 
   const setupReady =
@@ -523,7 +654,8 @@ function App() {
   const testableProviders = aiOptions.filter(
     ({ key }) => key === "stockfish" || providerConfigured(key),
   );
-  const boardOrientation = setup.blackPlayer === "human" ? "black" : "white";
+  const baseOrientation = setup.blackPlayer === "human" && setup.whitePlayer === "ai" ? "black" : "white";
+  const boardOrientation = flipped ? (baseOrientation === "white" ? "black" : "white") : baseOrientation;
   const displayedRanks =
     boardOrientation === "black" ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
   const displayedFiles =
@@ -562,6 +694,12 @@ function App() {
               התחלת משחק
               <span aria-hidden="true">←</span>
             </button>
+            {tournament && <button className="ghost-button" onClick={() => {
+              setTournamentSetup(tournament.setup ?? tournamentSetup);
+              setSelectedTournamentGame(tournament.games[0]?.id);
+              setTournament(current => ({...current, paused: true}));
+              setScreen(tournament.running ? "tournament" : "tournament-results");
+            }}>פתיחת טורניר שמור</button>}
             <button className="ghost-button" onClick={() => setScreen("tournament-setup")}>
               יצירת טורניר
             </button>
@@ -682,7 +820,7 @@ function App() {
                   }))
                 }
               >
-                {[1, 2, 3, 4, 5, 6, 8, 10].map((amount) => (
+                {[2, 4, 6, 8, 10].map((amount) => (
                   <option key={amount} value={amount}>{amount}</option>
                 ))}
               </select>
@@ -889,12 +1027,8 @@ function App() {
   }
 
   if (screen === "tournament-results" && tournament) {
-    const sortedStandings = Object.values(tournament.standings).sort(
-      (first, second) =>
-        second.points - first.points ||
-        second.wins - first.wins ||
-        first.losses - second.losses,
-    );
+    const sortedStandings = rankedStandings(tournament);
+    const leaders = sortedStandings.filter(row => row.points === sortedStandings[0].points && row.tieBreak === sortedStandings[0].tieBreak);
 
     return (
       <main className="app-shell results-screen">
@@ -911,7 +1045,7 @@ function App() {
             <p className="eyebrow">TOURNAMENT COMPLETE</p>
             <h1>הטורניר הסתיים</h1>
             <p>
-              המנצח: <strong>{sortedStandings[0]?.player.toUpperCase()}</strong>
+              המנצח: <strong>{leaders.map(row => row.player.toUpperCase()).join(" / ")}</strong>
               {" "}עם {sortedStandings[0]?.points} נקודות
             </p>
           </div>
@@ -919,7 +1053,7 @@ function App() {
           <div className="standings-table">
             <div className="standings-row standings-header">
               <span>מקום</span><span>משתתף</span><span>מש׳</span>
-              <span>ניצ׳</span><span>תיקו</span><span>הפס׳</span><span>נק׳</span>
+              <span>ניצ׳</span><span>תיקו</span><span>הפס׳</span><span>נק׳ (SB)</span>
             </div>
             {sortedStandings.map((row, index) => (
               <div className={`standings-row ${index === 0 ? "winner-row" : ""}`} key={row.player}>
@@ -929,7 +1063,7 @@ function App() {
                 <span>{row.wins}</span>
                 <span>{row.draws}</span>
                 <span>{row.losses}</span>
-                <strong>{row.points}</strong>
+                <strong title={`Sonneborn–Berger: ${row.tieBreak}`}>{row.points} ({row.tieBreak})</strong>
               </div>
             ))}
           </div>
@@ -946,12 +1080,14 @@ function App() {
                     : result.result === "white" ? "1–0" : "0–1"}
                 </b>
                 <strong>{result.black.toUpperCase()}</strong>
-                <small>{result.moves} מהלכים</small>
+                <small>{result.moves} חצאי מהלכים <button type="button" className="text-button" onClick={() => downloadText(`match-${result.number}.pgn`, exportMatch(result))}>PGN</button></small>
               </div>
             ))}
           </div>
 
           <div className="results-actions">
+            <button className="secondary-button" onClick={() => exportTournament(tournament)}>JSON</button>
+            <button className="secondary-button" onClick={() => downloadText("tournament.pgn", tournament.results.map(exportMatch).join("\n\n"))}>PGN</button>
             <button className="primary-button" onClick={() => setScreen("tournament-setup")}>
               טורניר חדש
             </button>
@@ -967,9 +1103,7 @@ function App() {
       tournament.games.find((item) => item.id === selectedTournamentGame) ??
       tournament.games[0];
     const selectedChess = new Chess(selectedGame.fen);
-    const sortedStandings = Object.values(tournament.standings).sort(
-      (first, second) => second.points - first.points || second.wins - first.wins,
-    );
+    const sortedStandings = rankedStandings(tournament);
     const completedGames = tournament.games.filter(
       (item) => item.status === "completed",
     ).length;
@@ -995,6 +1129,7 @@ function App() {
           </button>
         </header>
         <div className="tournament-progress"><span style={{ width: `${progress}%` }} /></div>
+        {storageError && <p role="alert">לא ניתן לשמור בדפדפן. מומלץ לייצא את התוצאות.</p>}
 
         <section className="game-layout tournament-layout">
           <div className="board-column">
@@ -1061,6 +1196,12 @@ function App() {
                   </>
                 )}
               </p>
+              {selectedGame.status === "blocked" && <button className="secondary-button" onClick={() => setTournament(current => ({
+                ...current,
+                games: fillSlots(current.games.map(item => item.id === selectedGame.id ? {...item, status: "queued", error: null} : item), tournamentSetup.concurrency)
+              }))}>נסה שוב</button>}
+              {selectedGame.pgn && <button className="text-button" onClick={() => downloadText("match.pgn", exportMatch(selectedGame))}>PGN</button>}
+              <p dir="ltr">{selectedGame.history?.join(" ")}</p>
             </div>
 
             <div className="history-card tournament-games-card">
@@ -1081,6 +1222,7 @@ function App() {
                     <span>{item.white.toUpperCase()} – {item.black.toUpperCase()}</span>
                     <small>
                       {item.status === "queued" && "ממתין"}
+                      {item.status === "blocked" && "שגיאה — נסה שוב"}
                       {item.status === "active" && (item.thinking ? "חושב" : "פעיל")}
                       {item.status === "completed" && (
                         item.result === "draw" ? "½–½" : item.result === "white" ? "1–0" : "0–1"
@@ -1101,7 +1243,7 @@ function App() {
                   <div key={row.player}>
                     <span>{index + 1}</span>
                     <strong>{row.player.toUpperCase()}</strong>
-                    <span>{row.points} נק׳</span>
+                    <span>{row.points} נק׳ · SB {row.tieBreak}</span>
                   </div>
                 ))}
               </div>
@@ -1116,7 +1258,8 @@ function App() {
               >
                 {tournament.paused ? "▶ המשך" : "Ⅱ השהיה"}
               </button>
-              <button className="danger-button" onClick={() => setScreen("tournament-setup")}>
+              <button className="secondary-button" onClick={() => exportTournament(tournament)}>JSON</button>
+              <button className="danger-button" onClick={() => {setTournament(current => ({...current, paused: true})); setScreen("home");}}>
                 יציאה מהטורניר
               </button>
             </div>
@@ -1159,10 +1302,10 @@ function App() {
               <div className="board-canvas" style={{ width: boardWidth, maxWidth: "100%" }}>
                 <Chessboard
                   options={{
-                    position: game.fen(),
+                    position: shownFen,
                     boardOrientation,
                     showNotation: false,
-                    allowDragging: !isPaused && !isLoading,
+                    allowDragging: !manualResult && reviewPly === null && !game.isGameOver() && !isPaused && !isLoading && (game.turn() === "w" ? setup.whitePlayer : setup.blackPlayer) === "human",
                     onPieceDrop: ({ sourceSquare, targetSquare }) =>
                       onDrop(sourceSquare, targetSquare),
                     boardStyle: { borderRadius: "8px" },
@@ -1176,7 +1319,7 @@ function App() {
                 {displayedFiles.map((file) => <span key={file}>{file}</span>)}
               </div>
             </div>
-            {isPaused && <div className="pause-overlay"><span>Ⅱ</span><strong>המשחק מושהה</strong></div>}
+            {isPaused && reviewPly === null && <div className="pause-overlay"><span>Ⅱ</span><strong>המשחק מושהה</strong></div>}
           </div>
 
           <div className="player-strip">
@@ -1193,7 +1336,7 @@ function App() {
         <aside className="game-panel">
           <div className="status-card">
             <p className="panel-label">מצב המשחק</p>
-            <h2 className={isLoading ? "loading-text" : ""}>{isPaused ? "המשחק מושהה" : status}</h2>
+            <h2 className={isLoading ? "loading-text" : ""}>{manualResult ? `${status} (${manualResult})` : status}</h2>
           </div>
 
           <div className="history-card">
@@ -1214,8 +1357,8 @@ function App() {
                     (_, index) => (
                       <div className="move-row" key={index}>
                         <b>{index + 1}.</b>
-                        <span>{gameHistory[index * 2]}</span>
-                        <span>{gameHistory[index * 2 + 1] ?? "…"}</span>
+                        <button className="text-button" onClick={() => reviewAt(index * 2 + 1)}>{gameHistory[index * 2]}</button>
+                        <button className="text-button" disabled={!gameHistory[index * 2 + 1]} onClick={() => reviewAt(index * 2 + 2)}>{gameHistory[index * 2 + 1] ?? "…"}</button>
                       </div>
                     ),
                   )}
@@ -1225,11 +1368,27 @@ function App() {
           </div>
 
           <div className="game-controls">
-            <button className="secondary-button" onClick={() => setIsPaused((value) => !value)}>
+            <button className="secondary-button" disabled={!!manualResult || game.isGameOver()} onClick={pauseMain}>
               {isPaused ? "▶ המשך" : "Ⅱ השהיה"}
             </button>
             <button className="danger-button" onClick={resetGame}>↻ התחלה מחדש</button>
           </div>
+          <div className="game-controls">
+            <button className="secondary-button" onClick={() => setFlipped(value => !value)}>↕ הפוך לוח</button>
+            <button className="secondary-button" disabled={!gameHistory.length} onClick={undoMove}>↶ ביטול מהלך</button>
+            <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={resign}>כניעה</button>
+            <button className="secondary-button" onClick={exportCurrent}>PGN</button>
+            <button className="secondary-button" onClick={() => downloadText("position.fen", shownFen)}>FEN</button>
+          </div>
+          <div className="game-controls">
+            <button className="text-button" disabled={(reviewPly ?? gameHistory.length) === 0} onClick={() => reviewAt(Math.max(0,(reviewPly ?? gameHistory.length)-1))}>◀</button>
+            <span dir="ltr">{reviewPly ?? gameHistory.length} / {gameHistory.length}</span>
+            <button className="text-button" disabled={reviewPly === null} onClick={() => reviewAt(Math.min(gameHistory.length,reviewPly+1))}>▶</button>
+            <button className="text-button" onClick={() => reviewAt(gameHistory.length)}>סוף</button>
+          </div>
+          <label className="field-card"><span>הכתרת חייל</span><select value={promotion} onChange={e => setPromotion(e.target.value)}>
+            <option value="q">♕ מלכה</option><option value="r">♖ צריח</option><option value="b">♗ רץ</option><option value="n">♘ פרש</option>
+          </select></label>
           <button className="text-button centered-button" onClick={() => setScreen("setup")}>חזרה להגדרות</button>
         </aside>
       </section>
