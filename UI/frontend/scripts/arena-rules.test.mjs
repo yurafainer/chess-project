@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSchedule, fillSlots, rankedStandings } from "../src/arenaRules.js";
+import { createSchedule, fillSlots, rankedStandings, canWinOnTime, tournamentMetrics } from "../src/arenaRules.js";
 import { Chess } from "chess.js";
 
 test("round robin has equal colors for each pairing", () => {
@@ -45,4 +45,21 @@ test("chess.js detects mate, repetition and all four promotion choices", () => {
     const position = new Chess("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
     assert.equal(position.move({from:"a7",to:"a8",promotion}).promotion,promotion);
   }
+});
+
+test("timeout material accounts for minor pieces and two knights", () => {
+  assert.equal(canWinOnTime(new Chess("4k3/7p/8/8/8/8/8/4K2N w - - 0 1"), "w"),false);
+  assert.equal(canWinOnTime(new Chess("4k3/8/8/8/8/8/8/3NK2N w - - 0 1"), "w"),false);
+  assert.equal(canWinOnTime(new Chess("4k3/7p/8/8/8/8/8/3NK2N w - - 0 1"), "w"),true);
+  assert.equal(canWinOnTime(new Chess("4k3/7p/8/8/8/8/8/4K2R w - - 0 1"), "w"),true);
+});
+test("tournament metrics distinguish retry attempts and blocked requests", () => {
+  const metrics = tournamentMetrics({standings:{a:{},b:{}},games:[{telemetry:[
+    {provider:"a",attempts:2,latencyMs:100,failed:false},
+    {provider:"a",attempts:1,latencyMs:300,failed:false},
+    {provider:"a",attempts:3,failed:true},
+    {provider:"b",attempts:0,failed:true}
+  ]}]});
+  assert.deepEqual(metrics[0],{provider:"a",moves:2,totalMs:400,illegal:4,failures:1,averageMs:200});
+  assert.equal(metrics[1].averageMs,null);
 });
