@@ -16,6 +16,7 @@ const defaultSetup = {
   blackAiProvider: "stockfish",
   difficulty: "medium",
   moveDelay: 800,
+  timeControl: "0+0",
 };
 
 const aiOptions = [
@@ -54,6 +55,10 @@ const createSchedule = (participants, gamesPerPairing) => {
   return matches;
 };
 
+const clockLabel = milliseconds => {
+  const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+};
 const STORAGE_KEY = "ai-chess-tournament-v2";
 const readTournament = () => {
   try {
@@ -129,6 +134,11 @@ function App() {
   const [flipped, setFlipped] = useState(false);
   const [reviewPly, setReviewPly] = useState(null);
   const [manualResult, setManualResult] = useState(null);
+  const clockRef = useRef(null);
+  const [clockDisplay, setClockDisplay] = useState(null);
+  const [hint, setHint] = useState("");
+  const [hintBusy, setHintBusy] = useState(false);
+  const hintEpoch = useRef(0);
   const [selectedTournamentGame, setSelectedTournamentGame] = useState(null);
   const tournamentMovesInFlight = useRef(new Set());
   const { getBestMoveForGame, stopEngine } = useStockfish();
@@ -136,12 +146,24 @@ function App() {
     mainEpoch.current += 1;
     mainBusy.current = false;
     stopEngine("main");
+    hintEpoch.current += 1;
+    stopEngine("hint");
+    setHintBusy(false);
+    setHint("");
     setIsLoading(false);
   }, [stopEngine]);
+  const freezeClock = useCallback(() => {
+    const clock = clockRef.current;
+    if (!clock || clock.startedAt === null) return;
+    clock[clock.turn] = Math.max(0, clock[clock.turn] - (performance.now() - clock.startedAt));
+    clock.startedAt = null;
+    setClockDisplay({w: clock.w, b: clock.b});
+  }, []);
   const setScreen = useCallback(next => {
+    freezeClock();
     invalidateMain();
     setScreenState(next);
-  }, [invalidateMain]);
+  }, [invalidateMain, freezeClock]);
   useEffect(() => {
     if (!tournament) return;
     try {
@@ -232,7 +254,7 @@ function App() {
           const response = await axios.post(
             `${API_URL}/api/providers/check`,
             { provider: item.key },
-            { timeout: 35_000 },
+            { timeout: 55_000 },
           );
           setProviderAvailability((current) => ({
             ...current,
@@ -295,12 +317,52 @@ function App() {
       provider,
       difficulty,
     }, {
-      timeout: 95_000,
+      timeout: 150_000,
     });
     if (response.data.game_over || !response.data.move_uci) throw new Error("AI did not return a move.");
     const uci = response.data.move_uci;
     return { from: uci.slice(0,2), to: uci.slice(2,4), ...(uci.length === 5 ? {promotion: uci[4]} : {}) };
   }, [getBestMoveForGame]);
+
+  const flagFall = useCallback((board, color) => {
+    freezeClock();
+    invalidateMain();
+    const winner = color === "w" ? "b" : "w";
+    const hasNonKing = board.board().flat().some(piece => piece && piece.color === winner && piece.type !== "k");
+    const result = hasNonKing ? (winner === "w" ? "1-0" : "0-1") : "1/2-1/2";
+    setManualResult(result);
+    setStatus(result === "1/2-1/2" ? "תיקו — הזמן אזל" : "הזמן אזל");
+    setIsPaused(false);
+  }, [freezeClock, invalidateMain]);
+
+  const settleClock = useCallback((board) => {
+    const clock = clockRef.current;
+    if (!clock) return true;
+    freezeClock();
+    if (clock[board.turn()] <= 0) {
+      flagFall(board, board.turn());
+      return false;
+    }
+    clock[board.turn()] += clock.increment;
+    clock.turn = board.turn() === "w" ? "b" : "w";
+    setClockDisplay({w: clock.w, b: clock.b});
+    return true;
+  }, [freezeClock, flagFall]);
+
+  useEffect(() => {
+    const clock = clockRef.current;
+    if (!clock || screen !== "game" || isPaused || manualResult || game.isGameOver()) return;
+    clock.turn = game.turn();
+    clock.startedAt = performance.now();
+    const tick = () => {
+      if (clockRef.current !== clock || clock.startedAt === null) return;
+      const remaining = Math.max(0, clock[clock.turn] - (performance.now() - clock.startedAt));
+      setClockDisplay({w: clock.turn === "w" ? remaining : clock.w, b: clock.turn === "b" ? remaining : clock.b});
+      if (remaining <= 0) flagFall(game, clock.turn);
+    };
+    const timer = setInterval(tick, 100);
+    return () => { clearInterval(timer); if (clockRef.current === clock) freezeClock(); };
+  }, [game, screen, isPaused, manualResult, freezeClock, flagFall]);
 
   const triggerAIMove = useCallback(async (currentGame) => {
     if (mainBusy.current) return;
@@ -335,6 +397,7 @@ function App() {
         return;
       }
 
+      if (!settleClock(currentGame)) return;
       setGame(gameCopy);
       updateGameStatus(gameCopy);
     } catch (error) {
@@ -353,7 +416,7 @@ function App() {
         setIsLoading(false);
       }
     }
-  }, [requestAIMove, setup.blackAiProvider, setup.difficulty, setup.moveDelay, setup.whiteAiProvider, updateGameStatus]);
+  }, [requestAIMove, setup.blackAiProvider, setup.difficulty, setup.moveDelay, setup.whiteAiProvider, updateGameStatus, settleClock]);
 
   useEffect(() => {
     if (screen !== "game" || isPaused || isLoading || manualResult || reviewPly !== null || game.isGameOver()) return;
@@ -381,6 +444,8 @@ function App() {
 
       if (!move) return false;
 
+      if (!settleClock(game)) return false;
+      setHint("");
       setGame(gameCopy);
       updateGameStatus(gameCopy);
 
@@ -394,6 +459,10 @@ function App() {
     invalidateMain();
     setManualResult(null);
     setReviewPly(null);
+    freezeClock();
+    const [minutes, increment] = setup.timeControl.split("+").map(Number);
+    clockRef.current = minutes > 0 ? {w: minutes*60000, b: minutes*60000, increment: increment*1000, turn: "w", startedAt: null} : null;
+    setClockDisplay(clockRef.current ? {w: clockRef.current.w, b: clockRef.current.b} : null);
     const newGame = new Chess();
     setGame(newGame);
     setGameHistory([]);
@@ -403,11 +472,12 @@ function App() {
   };
 
   const pauseMain = () => {
-    if (!isPaused) invalidateMain();
+    if (!isPaused) { freezeClock(); invalidateMain(); }
     setIsPaused(!isPaused);
     if (isPaused) setReviewPly(null);
   };
   const undoMove = () => {
+    if (clockRef.current) return;
     invalidateMain();
     const copy = new Chess();
     copy.loadPgn(game.pgn());
@@ -420,6 +490,8 @@ function App() {
     updateGameStatus(copy);
   };
   const reviewAt = ply => {
+    if (clockRef.current && !manualResult && !game.isGameOver()) return;
+    freezeClock();
     invalidateMain();
     setIsPaused(true);
     setReviewPly(ply === gameHistory.length ? null : ply);
@@ -431,11 +503,31 @@ function App() {
     const color = setup.whitePlayer === "human" && setup.blackPlayer === "ai" ? "w" :
       setup.blackPlayer === "human" && setup.whitePlayer === "ai" ? "b" : game.turn();
     if (!window.confirm("לוותר על המשחק?")) return;
+    freezeClock();
     invalidateMain();
     setManualResult(color === "w" ? "0-1" : "1-0");
     setStatus(color === "w" ? "ניצחון לשחור — כניעה" : "ניצחון ללבן — כניעה");
     setIsPaused(false);
     setReviewPly(null);
+  };
+  const agreeDraw = () => {
+    if (setup.whitePlayer !== "human" || setup.blackPlayer !== "human" || !window.confirm("שני השחקנים מסכימים לתיקו?")) return;
+    freezeClock(); invalidateMain(); setManualResult("1/2-1/2"); setStatus("תיקו בהסכמה"); setIsPaused(false); setReviewPly(null);
+  };
+  const analyzePosition = async () => {
+    if (clockRef.current && !manualResult && !game.isGameOver()) return;
+    if (!isPaused && !manualResult && !game.isGameOver()) reviewAt(gameHistory.length);
+    const epoch = ++hintEpoch.current;
+    setHintBusy(true);
+    try {
+      const board = new Chess(shownFen);
+      if (board.isGameOver()) {setHint("המשחק הסתיים"); return;}
+      const move = await getBestMoveForGame(shownFen, "hard", "hint");
+      if (epoch !== hintEpoch.current) return;
+      const played = board.move({from: move.slice(0,2), to: move.slice(2,4), ...(move.length === 5 ? {promotion: move[4]} : {})});
+      setHint(`Stockfish: ${played.san}`);
+    } catch { if (epoch === hintEpoch.current) setHint("לא ניתן לנתח את העמדה"); }
+    finally { if (epoch === hintEpoch.current) setHintBusy(false); }
   };
   const exportCurrent = () => {
     const copy = new Chess();
@@ -1012,6 +1104,9 @@ function App() {
             />
           </label>
 
+          <label className="field-card"><span className="field-label">בקרת זמן</span><select value={setup.timeControl} onChange={e => updateSetup("timeControl", e.target.value)}>
+            <option value="0+0">ללא שעון</option><option value="1+0">Bullet 1+0</option><option value="3+2">Blitz 3+2</option><option value="5+0">Blitz 5+0</option><option value="10+0">Rapid 10+0</option><option value="15+10">Rapid 15+10</option><option value="30+0">Classical 30+0</option>
+          </select></label>
           <div className="setup-summary">
             <span>לבן: {setup.whitePlayer === "human" ? "אדם" : setup.whiteAiProvider}</span>
             <span>שחור: {setup.blackPlayer === "human" ? "אדם" : setup.blackAiProvider}</span>
@@ -1289,6 +1384,7 @@ function App() {
               {topPlayer.piece}
             </span>
             <div><strong>{topPlayer.name}</strong><small>{topPlayer.subtitle}</small></div>
+            {clockDisplay && <strong dir="ltr">{clockLabel(clockDisplay[topPlayer.color === "white" ? "w" : "b"])}</strong>}
             {isLoading && game.turn() === (topPlayer.color === "white" ? "w" : "b") && (
               <span className="thinking-badge">חושב...</span>
             )}
@@ -1327,6 +1423,7 @@ function App() {
               {bottomPlayer.piece}
             </span>
             <div><strong>{bottomPlayer.name}</strong><small>{bottomPlayer.subtitle}</small></div>
+            {clockDisplay && <strong dir="ltr">{clockLabel(clockDisplay[bottomPlayer.color === "white" ? "w" : "b"])}</strong>}
             {isLoading && game.turn() === (bottomPlayer.color === "white" ? "w" : "b") && (
               <span className="thinking-badge">חושב...</span>
             )}
@@ -1368,15 +1465,18 @@ function App() {
           </div>
 
           <div className="game-controls">
-            <button className="secondary-button" disabled={!!manualResult || game.isGameOver()} onClick={pauseMain}>
+            <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || (!!clockDisplay && !isPaused)} onClick={pauseMain}>
               {isPaused ? "▶ המשך" : "Ⅱ השהיה"}
             </button>
             <button className="danger-button" onClick={resetGame}>↻ התחלה מחדש</button>
           </div>
           <div className="game-controls">
             <button className="secondary-button" onClick={() => setFlipped(value => !value)}>↕ הפוך לוח</button>
-            <button className="secondary-button" disabled={!gameHistory.length} onClick={undoMove}>↶ ביטול מהלך</button>
+            <button className="secondary-button" disabled={!gameHistory.length || !!clockDisplay} onClick={undoMove}>↶ ביטול מהלך</button>
             <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || (setup.whitePlayer === "ai" && setup.blackPlayer === "ai")} onClick={resign}>כניעה</button>
+            <button className="secondary-button" disabled={!!manualResult || game.isGameOver() || setup.whitePlayer !== "human" || setup.blackPlayer !== "human"} onClick={agreeDraw}>תיקו</button>
+            <button className="secondary-button" disabled={hintBusy || (!!clockDisplay && !manualResult && !game.isGameOver())} onClick={analyzePosition}>{hintBusy ? "מנתח..." : "ניתוח עמדה"}</button>
+            {hint && <strong dir="ltr">{hint}</strong>}
             <button className="secondary-button" onClick={exportCurrent}>PGN</button>
             <button className="secondary-button" onClick={() => downloadText("position.fen", shownFen)}>FEN</button>
           </div>
