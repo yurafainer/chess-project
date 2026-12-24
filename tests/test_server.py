@@ -1,4 +1,7 @@
+import os
 import unittest
+
+import httpx
 from unittest.mock import patch
 
 import chess
@@ -64,6 +67,42 @@ class ArenaTests(unittest.TestCase):
 
     def test_history_mismatch(self):
         self.assertEqual(self.post(pgn_history="1. e4 *").status_code, 400)
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "test-placeholder"}, clear=True)
+    @patch("ai_providers.httpx.post")
+    def test_openai_check_and_move_use_same_payload(self, upstream):
+        upstream.return_value = httpx.Response(
+            200, json={"status": "completed", "output": [
+                {"content": [{"type": "output_text", "text": "e2e4"}]}
+            ]}, request=httpx.Request("POST", "https://api.openai.test"),
+        )
+        check = self.client.post("/api/providers/check", json={"provider": "chatgpt"})
+        self.assertEqual(check.status_code, 200)
+        self.assertTrue(check.json()["available"])
+        self.assertEqual(check.json()["model"], "gpt-6-luna")
+        self.assertEqual(self.post(provider="chatgpt").json()["move_uci"], "e2e4")
+        first, second = [call.kwargs["json"] for call in upstream.call_args_list]
+        self.assertEqual(first, second)
+        self.assertIn("Legal UCI moves:", first["input"])
+
+    @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-placeholder"}, clear=True)
+    @patch("ai_providers.httpx.post")
+    def test_claude_check_and_move_classify_billing_error(self, upstream):
+        upstream.return_value = httpx.Response(
+            400, json={"error": {"type": "invalid_request_error",
+                                "message": "Your credit balance is too low. SECRET_SENTINEL"}},
+            request=httpx.Request("POST", "https://api.anthropic.test"),
+        )
+        check = self.client.post("/api/providers/check", json={"provider": "claude"})
+        self.assertEqual(check.status_code, 200)
+        self.assertFalse(check.json()["available"])
+        self.assertIn("billing or credits", check.json()["detail"])
+        self.assertNotIn("SECRET_SENTINEL", check.text)
+        move = self.post(provider="claude")
+        self.assertEqual(move.status_code, 503)
+        self.assertIn("billing or credits", move.json()["detail"])
+        self.assertNotIn("SECRET_SENTINEL", move.text)
+        self.assertEqual(upstream.call_count, 2)  # no retries for a billing failure
 
 if __name__ == "__main__":
     unittest.main()

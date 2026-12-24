@@ -66,7 +66,7 @@ def check_provider(request: ProviderCheckRequest):
     try:
         raw_move = request_move(
             provider,
-            "Starting chess position. You are playing White. Return one legal move.",
+            build_move_prompt(board, "", "medium"),
         )
         move = parse_legal_move(board, raw_move)
         if not move:
@@ -108,6 +108,16 @@ def parse_legal_move(board: chess.Board, raw_response: str) -> chess.Move | None
     return None
 
 
+
+def build_move_prompt(board: chess.Board, history: str, difficulty: str) -> str:
+    return (
+        f"Current position (FEN): {board.fen()}\n"
+        f"Move history: {history or 'No moves yet.'}\n"
+        f"Difficulty: {difficulty}\n"
+        f"Legal UCI moves: {' '.join(move.uci() for move in board.legal_moves)}\n"
+        "Return your legal move."
+    )
+
 @app.post("/api/move")
 def make_ai_move(request: MoveRequest):
     try:
@@ -133,13 +143,7 @@ def make_ai_move(request: MoveRequest):
         outcome = board.outcome()
         return {"game_over": True, "result": outcome.result() if outcome else "1/2-1/2"}
 
-    base_prompt = (
-        f"Current position (FEN): {request.fen}\n"
-        f"Move history: {request.pgn_history or 'No moves yet.'}\n"
-        f"Difficulty: {request.difficulty}\n"
-        f"Legal UCI moves: {' '.join(move.uci() for move in board.legal_moves)}\n"
-        "Return your legal move."
-    )
+    base_prompt = build_move_prompt(board, request.pgn_history, request.difficulty)
     last_response = ""
 
     for attempt in range(1, 4):
