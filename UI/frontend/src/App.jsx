@@ -226,7 +226,7 @@ function App() {
             [item.key]: {
               status: response.data.available ? "available" : "unavailable",
               detail: response.data.available
-                ? `זמין · ${response.data.latency_ms}ms`
+                ? `זמין · ${response.data.model ?? item.model} · ${response.data.latency_ms}ms`
                 : response.data.detail,
             },
           }));

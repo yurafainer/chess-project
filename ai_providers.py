@@ -1,4 +1,7 @@
+import logging
 import os
+import re
+from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass
 
 import httpx
@@ -8,6 +11,23 @@ from google.genai import types, errors
 
 class ProviderError(RuntimeError):
     pass
+
+
+logger = logging.getLogger(__name__)
+OPENAI_DEFAULT_MODEL = "gpt-6.2-sol"
+ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-6"
+OPENAI_FAST_MODEL = "gpt-6-luna"
+ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
+OPENAI_STRONG_MODEL = "gpt-6.2-sol"
+ANTHROPIC_STRONG_MODEL = "claude-sonnet-5-6"
+
+
+def _configured_model(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
+
+
+def _has_key(name: str) -> bool:
+    return bool(os.getenv(name, "").strip())
 
 
 @dataclass(frozen=True)
@@ -40,43 +60,43 @@ def provider_catalog() -> list[ProviderInfo]:
             "gemini",
             "Gemini",
             os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-            bool(os.getenv("GEMINI_API_KEY")),
+            _has_key("GEMINI_API_KEY"),
         ),
         ProviderInfo(
             "chatgpt",
             "ChatGPT",
-            os.getenv("OPENAI_MODEL", "gpt-5-mini"),
-            bool(os.getenv("OPENAI_API_KEY")),
+            _configured_model("OPENAI_MODEL", OPENAI_DEFAULT_MODEL),
+            _has_key("OPENAI_API_KEY"),
         ),
         ProviderInfo(
             "claude",
             "Claude",
-            os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            bool(os.getenv("ANTHROPIC_API_KEY")),
+            _configured_model("ANTHROPIC_MODEL", ANTHROPIC_DEFAULT_MODEL),
+            _has_key("ANTHROPIC_API_KEY"),
         ),
         ProviderInfo(
             "grok",
             "Grok",
             os.getenv("XAI_MODEL", "grok-4.5"),
-            bool(os.getenv("XAI_API_KEY")),
+            _has_key("XAI_API_KEY"),
         ),
         ProviderInfo(
             "openrouter",
             "OpenRouter",
             os.getenv("OPENROUTER_MODEL", "openrouter/free"),
-            bool(os.getenv("OPENROUTER_API_KEY")),
+            _has_key("OPENROUTER_API_KEY"),
         ),
         ProviderInfo(
             "deepseek",
             "DeepSeek (OpenRouter Free)",
             "automatic free DeepSeek model",
-            bool(os.getenv("OPENROUTER_API_KEY")),
+            _has_key("OPENROUTER_API_KEY"),
         ),
         ProviderInfo(
             "qwen",
             "Qwen (OpenRouter Free)",
             "automatic free Qwen model",
-            bool(os.getenv("OPENROUTER_API_KEY")),
+            _has_key("OPENROUTER_API_KEY"),
         ),
     ]
 
@@ -104,50 +124,98 @@ def _gemini(prompt: str) -> str:
 
 def _openai(prompt: str) -> str:
     api_key = _required_env("OPENAI_API_KEY", "OpenAI")
+    model = _configured_model("OPENAI_MODEL", OPENAI_DEFAULT_MODEL)
+    payload = {
+        "model": model,
+        "instructions": SYSTEM_PROMPT,
+        "input": prompt,
+        "max_output_tokens": 512,
+    }
+    # Luna defaults to medium reasoning. This endpoint needs a single short
+    # move, not a hidden reasoning trace that exhausts the output budget.
+    # Keep legacy and other explicitly selected models' request shape intact.
+    timeout = 12
+    if model == OPENAI_FAST_MODEL or model.startswith(OPENAI_FAST_MODEL + "-"):
+        payload["reasoning"] = {"effort": "none"}
+    elif model == OPENAI_STRONG_MODEL or model.startswith(OPENAI_STRONG_MODEL + "-"):
+        # Sol rejects reasoning=none. Give its low-effort reasoning a bounded
+        # budget that still leaves room for the final UCI move.
+        payload["reasoning"] = {"effort": "low"}
+        payload["max_output_tokens"] = 1536
+        timeout = 16
     response = httpx.post(
         "https://api.openai.com/v1/responses",
         headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
-            "instructions": SYSTEM_PROMPT,
-            "input": prompt,
-            "max_output_tokens": 512,
-        },
-        timeout=12,
+        json=payload,
+        timeout=timeout,
     )
     response.raise_for_status()
     data = response.json()
-    if data.get("output_text"):
-        return data["output_text"]
-    for item in data.get("output", []):
-        for content in item.get("content", []):
-            if content.get("type") == "output_text":
-                return content.get("text", "")
+    if data.get("status") == "incomplete":
+        raise ProviderError("OpenAI response was incomplete; no move accepted. Check model settings.")
+    direct_text = data.get("output_text")
+    if isinstance(direct_text, str) and direct_text.strip():
+        return direct_text
+    # Collect every output text block, rather than silently accepting a move
+    # when a later block adds a second candidate.
+    text_blocks = [
+        content["text"]
+        for item in data.get("output", [])
+        for content in item.get("content", [])
+        if content.get("type") == "output_text"
+        and isinstance(content.get("text"), str) and content["text"].strip()
+    ]
+    if text_blocks:
+        return "\n".join(text_blocks)
     raise ProviderError("OpenAI returned no text move.")
 
 
 def _claude(prompt: str) -> str:
     api_key = _required_env("ANTHROPIC_API_KEY", "Claude")
+    model = _configured_model("ANTHROPIC_MODEL", ANTHROPIC_DEFAULT_MODEL)
+    payload = {
+        "model": model,
+        "system": SYSTEM_PROMPT,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 128,
+    }
+    timeout = 12
+    version = "2023-06-01"
+    if model == ANTHROPIC_FAST_MODEL or model.startswith(ANTHROPIC_FAST_MODEL + "-"):
+        # Haiku 5.5 rejects temperature/top_p/top_k. Turn off adaptive
+        # thinking explicitly for this one-move, low-latency workload.
+        payload["thinking"] = {"type": "disabled"}
+    elif model == ANTHROPIC_STRONG_MODEL or model.startswith(ANTHROPIC_STRONG_MODEL + "-"):
+        # Sonnet 5.6 accepts adaptive thinking only. No sampling parameters.
+        payload["thinking"] = {"type": "adaptive"}
+        payload["output_config"] = {"effort": "low"}
+        payload["max_tokens"] = 1536
+        version = "2026-10-21"
+        timeout = 16
+    elif re.match(r"^claude-(?:haiku|sonnet|opus)-4-[0-6](?:-|$)", model) or model.startswith("claude-3"):
+        # The legacy Claude models support temperature.
+        payload["temperature"] = 0.1
     response = httpx.post(
         "https://api.anthropic.com/v1/messages",
         headers={
             "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
+            "anthropic-version": version,
             "content-type": "application/json",
         },
-        json={
-            "model": os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            "system": SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 30,
-            "temperature": 0.1,
-        },
-        timeout=12,
+        json=payload,
+        timeout=timeout,
     )
     response.raise_for_status()
-    for block in response.json().get("content", []):
-        if block.get("type") == "text":
-            return block.get("text", "")
+    data = response.json()
+    if data.get("stop_reason") == "max_tokens":
+        raise ProviderError("Claude response was truncated; check the model output limit.")
+    text_blocks = [
+        block["text"] for block in data.get("content", [])
+        if block.get("type") == "text"
+        and isinstance(block.get("text"), str) and block["text"].strip()
+    ]
+    if text_blocks:
+        return "\n".join(text_blocks)
     raise ProviderError("Claude returned no text move.")
 
 
@@ -171,6 +239,14 @@ def _grok(prompt: str) -> str:
     return response.json()["choices"][0]["message"]["content"]
 
 
+def _is_zero_price(value) -> bool:
+    try:
+        number = Decimal(str(value))
+        return number.is_finite() and number == 0
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+
+
 def _find_free_openrouter_model(api_key: str, family: str) -> str:
     response = httpx.get(
         "https://openrouter.ai/api/v1/models",
@@ -186,8 +262,9 @@ def _find_free_openrouter_model(api_key: str, family: str) -> str:
         pricing = model.get("pricing") or {}
         if (
             model_id.startswith(prefix)
-            and str(pricing.get("prompt", "")) == "0"
-            and str(pricing.get("completion", "")) == "0"
+            and _is_zero_price(pricing.get("prompt"))
+            and _is_zero_price(pricing.get("completion"))
+            and _is_zero_price(pricing.get("request", 0))
         ):
             candidates.append(model["id"])
 
@@ -255,6 +332,54 @@ PROVIDERS = {
 }
 
 
+def _http_failure_detail(provider: str, response: httpx.Response) -> str:
+    """Return an actionable public-safe error, without exposing upstream text."""
+    status = response.status_code
+    try:
+        error = response.json().get("error", {})
+        if not isinstance(error, dict):
+            error = {}
+    except (ValueError, AttributeError):
+        error = {}
+    code = str(error.get("code") or error.get("type") or "").lower()
+    message = str(error.get("message") or "").lower()
+
+    if status == 402 or code in {
+        "insufficient_quota", "billing_hard_limit_reached", "organization_usage_limit_exceeded",
+        "billing_error", "credit_balance_too_low",
+    } or (status in {400, 429} and any(
+        phrase in message for phrase in ("credit balance is too low", "insufficient credit", "billing hard limit")
+    )):
+        detail = "API billing or credits exhausted; check the provider's billing page"
+    elif status == 404 or code == "model_not_found":
+        detail = "model or resource not available; check model ID and project access"
+    elif status == 401:
+        detail = "API key rejected; check the server configuration"
+    elif status == 403:
+        detail = "access denied; check API key permissions and model access"
+    elif status == 429:
+        detail = "rate limit or quota exceeded; check provider limits before retrying"
+    elif status == 400:
+        detail = "model or request configuration rejected; check model parameters and account status"
+    elif status >= 500:
+        detail = "provider service unavailable; retry later"
+    else:
+        detail = "provider request failed"
+
+    # Upstream messages, bodies, headers and exception strings can contain
+    # credentials or private inputs. Log only this fixed classification and
+    # a narrowly validated request ID; never relay upstream text to clients.
+    request_id = response.headers.get("x-request-id") or response.headers.get("request-id") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", request_id):
+        request_id = "-"
+    # An upstream request ID should not be a credential, even if it happens
+    # to contain a syntactically permitted string.
+    if request_id.lower().startswith(("sk-", "sk_", "key-", "bearer")):
+        request_id = "-"
+    logger.warning("provider=%s status=%s detail=%s request_id=%s", provider, status, detail, request_id)
+    return f"{provider} HTTP {status}: {detail}"
+
+
 def request_move(provider: str, prompt: str) -> str:
     adapter = PROVIDERS.get(provider.lower())
     if not adapter:
@@ -268,13 +393,10 @@ def request_move(provider: str, prompt: str) -> str:
             raise ProviderError(f"{provider} returned an empty response.")
         return response_text.strip().replace("`", "")
     except httpx.HTTPStatusError as error:
-        status = error.response.status_code
-        message = {401: "API key rejected; check the server configuration", 403: "access denied",
-                   400: "model or request configuration rejected", 429: "rate limit or quota exceeded"}.get(status, "provider request failed")
-        raise ProviderError(f"{provider} HTTP {status}: {message}") from error
+        raise ProviderError(_http_failure_detail(provider.lower(), error.response)) from error
     except errors.APIError as error:
         raise ProviderError(f"{provider} API returned an error (code {error.code}).") from error
     except httpx.HTTPError as error:
         raise ProviderError(f"{provider} connection failed.") from error
-    except (KeyError, IndexError, TypeError, ValueError) as error:
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as error:
         raise ProviderError(f"{provider} returned an unexpected response format.") from error
