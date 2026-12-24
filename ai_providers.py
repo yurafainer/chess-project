@@ -16,6 +16,10 @@ class ProviderError(RuntimeError):
 logger = logging.getLogger(__name__)
 OPENAI_DEFAULT_MODEL = "gpt-6-luna"
 ANTHROPIC_DEFAULT_MODEL = "claude-haiku-5-5"
+OPENAI_FAST_MODEL = "gpt-6-luna"
+ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
+OPENAI_STRONG_MODEL = "gpt-6.2-sol"
+ANTHROPIC_STRONG_MODEL = "claude-sonnet-5-6"
 
 
 def _configured_model(name: str, default: str) -> str:
@@ -130,13 +134,20 @@ def _openai(prompt: str) -> str:
     # Luna defaults to medium reasoning. This endpoint needs a single short
     # move, not a hidden reasoning trace that exhausts the output budget.
     # Keep legacy and other explicitly selected models' request shape intact.
-    if model == OPENAI_DEFAULT_MODEL or model.startswith(OPENAI_DEFAULT_MODEL + "-"):
+    timeout = 12
+    if model == OPENAI_FAST_MODEL or model.startswith(OPENAI_FAST_MODEL + "-"):
         payload["reasoning"] = {"effort": "none"}
+    elif model == OPENAI_STRONG_MODEL or model.startswith(OPENAI_STRONG_MODEL + "-"):
+        # Sol rejects reasoning=none. Give its low-effort reasoning a bounded
+        # budget that still leaves room for the final UCI move.
+        payload["reasoning"] = {"effort": "low"}
+        payload["max_output_tokens"] = 1536
+        timeout = 16
     response = httpx.post(
         "https://api.openai.com/v1/responses",
         headers={"Authorization": f"Bearer {api_key}"},
         json=payload,
-        timeout=12,
+        timeout=timeout,
     )
     response.raise_for_status()
     data = response.json()
@@ -168,10 +179,19 @@ def _claude(prompt: str) -> str:
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 128,
     }
-    if model == ANTHROPIC_DEFAULT_MODEL or model.startswith(ANTHROPIC_DEFAULT_MODEL + "-"):
+    timeout = 12
+    version = "2023-06-01"
+    if model == ANTHROPIC_FAST_MODEL or model.startswith(ANTHROPIC_FAST_MODEL + "-"):
         # Haiku 5.5 rejects temperature/top_p/top_k. Turn off adaptive
         # thinking explicitly for this one-move, low-latency workload.
         payload["thinking"] = {"type": "disabled"}
+    elif model == ANTHROPIC_STRONG_MODEL or model.startswith(ANTHROPIC_STRONG_MODEL + "-"):
+        # Sonnet 5.6 accepts adaptive thinking only. No sampling parameters.
+        payload["thinking"] = {"type": "adaptive"}
+        payload["output_config"] = {"effort": "low"}
+        payload["max_tokens"] = 1536
+        version = "2026-10-21"
+        timeout = 16
     elif re.match(r"^claude-(?:haiku|sonnet|opus)-4-[0-6](?:-|$)", model) or model.startswith("claude-3"):
         # The legacy Claude models support temperature.
         payload["temperature"] = 0.1
@@ -179,11 +199,11 @@ def _claude(prompt: str) -> str:
         "https://api.anthropic.com/v1/messages",
         headers={
             "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
+            "anthropic-version": version,
             "content-type": "application/json",
         },
         json=payload,
-        timeout=12,
+        timeout=timeout,
     )
     response.raise_for_status()
     data = response.json()

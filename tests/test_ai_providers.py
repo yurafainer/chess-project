@@ -56,6 +56,20 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(sent["max_output_tokens"], 512)
 
     @patch("ai_providers.httpx.post")
+    def test_sol_62_reasoning_is_low_and_bounded(self, post):
+        os.environ["OPENAI_MODEL"] = "gpt-6.2-sol"
+        post.return_value = response(payload={"output": [
+            {"type": "reasoning"},
+            {"type": "message", "content": [{"type": "output_text", "text": "e2e4"}]}
+        ]})
+        self.assertEqual(request_move("chatgpt", "position"), "e2e4")
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual(sent["model"], "gpt-6.2-sol")
+        self.assertEqual(sent["reasoning"], {"effort": "low"})
+        self.assertEqual(sent["max_output_tokens"], 1536)
+        self.assertEqual(post.call_args.kwargs["timeout"], 16)
+
+    @patch("ai_providers.httpx.post")
     def test_explicit_legacy_openai_model_is_preserved(self, post):
         os.environ["OPENAI_MODEL"] = "gpt-5-mini"
         post.return_value = response(payload={"output_text": "e2e4"})
@@ -77,6 +91,23 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("top_p", sent)
         self.assertNotIn("top_k", sent)
         self.assertGreaterEqual(sent["max_tokens"], 128)
+
+    @patch("ai_providers.httpx.post")
+    def test_sonnet_56_adaptive_thinking_and_bounded_budget(self, post):
+        os.environ["ANTHROPIC_MODEL"] = "claude-sonnet-5-6"
+        post.return_value = response(payload={"content": [
+            {"type": "thinking", "thinking": "hidden"},
+            {"type": "text", "text": "e2e4"}
+        ]})
+        self.assertEqual(request_move("claude", "position"), "e2e4")
+        sent = post.call_args.kwargs["json"]
+        self.assertEqual(sent["model"], "claude-sonnet-5-6")
+        self.assertEqual(sent["thinking"], {"type": "adaptive"})
+        self.assertEqual(sent["output_config"], {"effort": "low"})
+        self.assertNotIn("temperature", sent)
+        self.assertEqual(sent["max_tokens"], 1536)
+        self.assertEqual(post.call_args.kwargs["headers"]["anthropic-version"], "2026-10-21")
+        self.assertEqual(post.call_args.kwargs["timeout"], 16)
 
     @patch("ai_providers.httpx.post")
     def test_explicit_legacy_claude_model_is_preserved(self, post):

@@ -87,7 +87,12 @@ npm run dev
 ברירת המחדל של Claude היא `claude-haiku-5-5` (Messages API, ללא thinking וללא
 temperature). משתני הסביבה `OPENAI_MODEL` ו-`ANTHROPIC_MODEL` ממשיכים לאפשר
 בחירה מפורשת של מודל אחר; אם הוגדר ערך ישן, יש לעדכן אותו או להסיר את ההגדרה
-כדי להשתמש בברירת המחדל החדשה. פריסה קיימת ב-Vercel דורשת Redeploy אחרי
+כדי להשתמש בברירת המחדל החדשה. למבחן מודלים חזק יותר אפשר לבחור
+`OPENAI_MODEL=gpt-6.2-sol` ו-`ANTHROPIC_MODEL=claude-sonnet-5-6`.
+שניהם משתמשים ב-reasoning/effort ברמה low ותקרת 1536 טוקני פלט למסע;
+Sonnet 5.6 דורש adaptive thinking ואינו מקבל temperature.
+הדגמים החזקים יקרים יותר (יש לבדוק מחיר, תקציב ומגבלות אצל הספק).
+פריסה קיימת ב-Vercel דורשת Redeploy אחרי
 עדכון משתני סביבה. מפתח API אינו מבטיח גישה לכל מודל ואינו תחליף לחשבון API
 עם קרדיטים והרשאות.
 
