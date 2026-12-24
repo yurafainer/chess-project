@@ -83,16 +83,16 @@ npm run dev
 
 ## בדיקת חיבור ועדכון המודלים
 
-ברירת המחדל של OpenAI היא `gpt-6-luna` (Responses API, ללא reasoning נוסף).
-ברירת המחדל של Claude היא `claude-haiku-5-5` (Messages API, ללא thinking וללא
-temperature). משתני הסביבה `OPENAI_MODEL` ו-`ANTHROPIC_MODEL` ממשיכים לאפשר
-בחירה מפורשת של מודל אחר; אם הוגדר ערך ישן, יש לעדכן אותו או להסיר את ההגדרה
-כדי להשתמש בברירת המחדל החדשה. למבחן מודלים חזק יותר אפשר לבחור
-`OPENAI_MODEL=gpt-6.2-sol` ו-`ANTHROPIC_MODEL=claude-sonnet-5-6`.
-שניהם משתמשים ב-reasoning/effort ברמה low ותקרת 1536 טוקני פלט למסע;
-Sonnet 5.6 דורש adaptive thinking ואינו מקבל temperature.
-הדגמים החזקים יקרים יותר (יש לבדוק מחיר, תקציב ומגבלות אצל הספק).
-פריסה קיימת ב-Vercel דורשת Redeploy אחרי
+ברירת המחדל היא `gpt-6.2-sol` ב-Responses API ו-`claude-sonnet-5-6`
+ב-Messages API. שניהם משתמשים ב-reasoning/effort ברמה low ובתקרת 1536
+טוקני פלט למסע; Sonnet 5.6 דורש adaptive thinking ואינו מקבל temperature.
+אלו מודלים בתשלום לפי שימוש; יש להגדיר מגבלות תקציב וגישה אצל הספק לפני
+שימוש במפתחות בתשלום באתר ציבורי.
+
+משתני הסביבה `OPENAI_MODEL` ו-`ANTHROPIC_MODEL` מאפשרים לבחור מודל אחר.
+לשימוש חסכוני ניתן להגדיר `OPENAI_MODEL=gpt-6-luna` ו-
+`ANTHROPIC_MODEL=claude-haiku-5-5`.
+מפתח API אינו מבטיח גישה לכל מודל. פריסה קיימת ב-Vercel דורשת Redeploy אחרי
 עדכון משתני סביבה. מפתח API אינו מבטיח גישה לכל מודל ואינו תחליף לחשבון API
 עם קרדיטים והרשאות.
 
@@ -106,8 +106,8 @@ Sonnet 5.6 דורש adaptive thinking ואינו מקבל temperature.
 הספק, הסטטוס, התיאור המסווג ומזהה הבקשה אם הוא זמין ובפורמט תקין.
 OpenRouter Free אינו עובר למודל בתשלום במקרה שלא נמצא מודל חינמי.
 
-תיעוד: [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna),
-[Claude Haiku 5.5 migration](https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide).
+תיעוד: [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol),
+[Claude Sonnet 5.6 migration](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
 
 ## העלאה ל-GitHub ופרסום
 

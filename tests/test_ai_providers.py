@@ -43,6 +43,7 @@ class ProviderTests(unittest.TestCase):
 
     @patch("ai_providers.httpx.post")
     def test_openai_luna_request_and_nested_response(self, post):
+        os.environ["OPENAI_MODEL"] = "gpt-6-luna"
         post.return_value = response(payload={
             "status": "completed",
             "output": [{"type": "reasoning"}, {
@@ -79,6 +80,7 @@ class ProviderTests(unittest.TestCase):
 
     @patch("ai_providers.httpx.post")
     def test_haiku_55_no_unsupported_sampling_or_thinking(self, post):
+        os.environ["ANTHROPIC_MODEL"] = "claude-haiku-5-5"
         post.return_value = response(payload={
             "stop_reason": "end_turn",
             "content": [{"type": "text", "text": "e2e4"}]

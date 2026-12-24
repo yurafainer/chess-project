@@ -79,7 +79,7 @@ class ArenaTests(unittest.TestCase):
         check = self.client.post("/api/providers/check", json={"provider": "chatgpt"})
         self.assertEqual(check.status_code, 200)
         self.assertTrue(check.json()["available"])
-        self.assertEqual(check.json()["model"], "gpt-6-luna")
+        self.assertEqual(check.json()["model"], "gpt-6.2-sol")
         self.assertEqual(self.post(provider="chatgpt").json()["move_uci"], "e2e4")
         first, second = [call.kwargs["json"] for call in upstream.call_args_list]
         self.assertEqual(first, second)

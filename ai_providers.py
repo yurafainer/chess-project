@@ -14,8 +14,8 @@ class ProviderError(RuntimeError):
 
 
 logger = logging.getLogger(__name__)
-OPENAI_DEFAULT_MODEL = "gpt-6-luna"
-ANTHROPIC_DEFAULT_MODEL = "claude-haiku-5-5"
+OPENAI_DEFAULT_MODEL = "gpt-6.2-sol"
+ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-6"
 OPENAI_FAST_MODEL = "gpt-6-luna"
 ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
 OPENAI_STRONG_MODEL = "gpt-6.2-sol"
